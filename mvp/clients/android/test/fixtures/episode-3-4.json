@@ -1,0 +1,154 @@
+[
+  {
+    "session_id": "65e3c00a-74b9-433c-80af-0fe6ad028c6a",
+    "beat_id": "B01",
+    "next_beat_id": "B02",
+    "text": "武松要去阳谷县啦。\n他去看哥哥武大郎。\n他背起小包袱，拿起哨棒——就是一根长长的木棍。",
+    "audio_url": "/api/audio/B01.wav",
+    "choices": [
+      {
+        "id": "no",
+        "label": "不能喝"
+      },
+      {
+        "id": "yes",
+        "label": "能喝"
+      }
+    ],
+    "is_end": false,
+    "fallback": false
+  },
+  {
+    "session_id": "65e3c00a-74b9-433c-80af-0fe6ad028c6a",
+    "beat_id": "B02",
+    "next_beat_id": "B03",
+    "text": "对啦，不能喝！\n你说得真棒。\n山脚下有个小酒店，门口贴着：三碗不过冈。",
+    "audio_url": "/api/audio/B02.wav",
+    "choices": [
+      {
+        "id": "wait",
+        "label": "听店家的话，等天亮"
+      },
+      {
+        "id": "go",
+        "label": "现在就上山"
+      }
+    ],
+    "is_end": false,
+    "fallback": false
+  },
+  {
+    "session_id": "65e3c00a-74b9-433c-80af-0fe6ad028c6a",
+    "beat_id": "B03",
+    "next_beat_id": "B04",
+    "text": "等天亮，你说得真棒！\n店家着急地说：“天快黑啦，山上有大老虎，别上山！\n武松笑着说：“谢谢提醒，天还亮着呢，我快快走。",
+    "audio_url": "/api/audio/B03.wav",
+    "choices": [
+      {
+        "id": "wind",
+        "label": "学风声：呼——呼——"
+      },
+      {
+        "id": "tiger",
+        "label": "学老虎叫：嗷呜——"
+      }
+    ],
+    "is_end": false,
+    "fallback": false
+  },
+  {
+    "session_id": "65e3c00a-74b9-433c-80af-0fe6ad028c6a",
+    "beat_id": "B04",
+    "next_beat_id": "B05",
+    "text": "呼——呼——哇，你学得跟大风一样！\n武松慢慢地走上山，天越来越暗。\n风一吹，呼——呼——他的头有点晕。",
+    "audio_url": "/api/audio/B04.wav",
+    "choices": [
+      {
+        "id": "hide",
+        "label": "躲到大石头后面"
+      },
+      {
+        "id": "shout",
+        "label": "大声喊大人"
+      }
+    ],
+    "is_end": false,
+    "fallback": false
+  },
+  {
+    "session_id": "65e3c00a-74b9-433c-80af-0fe6ad028c6a",
+    "beat_id": "B05",
+    "next_beat_id": "B06",
+    "text": "躲到大石头后面，太聪明啦！\n草丛里，沙——沙——动了一下。\n嗷呜——大老虎跳出来啦！",
+    "audio_url": "/api/audio/B05.wav",
+    "choices": [
+      {
+        "id": "knocked",
+        "label": "被武松打趴下了"
+      },
+      {
+        "id": "scared",
+        "label": "它害怕了"
+      }
+    ],
+    "is_end": false,
+    "fallback": false
+  },
+  {
+    "session_id": "65e3c00a-74b9-433c-80af-0fe6ad028c6a",
+    "beat_id": "B06",
+    "next_beat_id": "B07",
+    "text": "对啦，被武松打趴下了！\n武松一躲，举起哨棒，咚！\n老虎趴下了，夹着尾巴，逃进山林啦。",
+    "audio_url": "/api/audio/B06.wav",
+    "choices": [
+      {
+        "id": "warn",
+        "label": "告诉大家山上有老虎"
+      },
+      {
+        "id": "eat",
+        "label": "回家吃饭"
+      }
+    ],
+    "is_end": false,
+    "fallback": false
+  },
+  {
+    "session_id": "65e3c00a-74b9-433c-80af-0fe6ad028c6a",
+    "beat_id": "B07",
+    "next_beat_id": "B08",
+    "text": "告诉大家山上有老虎，对啦！\n你真会想。\n天亮了，武松慢慢地走下山。",
+    "audio_url": "/api/audio/B07.wav",
+    "choices": [
+      {
+        "id": "again",
+        "label": "再讲一遍"
+      },
+      {
+        "id": "tomorrow",
+        "label": "明天再讲"
+      }
+    ],
+    "is_end": false,
+    "fallback": false
+  },
+  {
+    "session_id": "65e3c00a-74b9-433c-80af-0fe6ad028c6a",
+    "beat_id": "B08",
+    "next_beat_id": null,
+    "text": "遇到危险要大声喊大人，不一个人进山。小朋友不能喝酒。武松勇敢又机灵，用哨棒把老虎打趴下，老虎逃进深山啦，要不要再讲一遍？",
+    "audio_url": "/api/audio/B08.wav",
+    "choices": [
+      {
+        "id": "again",
+        "label": "再讲一遍"
+      },
+      {
+        "id": "tomorrow",
+        "label": "明天再讲"
+      }
+    ],
+    "is_end": true,
+    "fallback": false
+  }
+]

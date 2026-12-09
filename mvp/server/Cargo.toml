@@ -1,0 +1,27 @@
+[package]
+name = "wusong-story-server"
+version = "0.2.0"
+edition = "2021"
+description = "Kids AI storytelling MVP server — Wu Song fights the tiger (SOURCE_BIBLE v0.2)"
+license = "MIT"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tower-http = { version = "0.6", features = ["cors", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+regex = "1"
+url = "2"
+
+# slice 3 — persistence + device-token auth
+sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio", "migrate"] }
+sha2 = "0.10"
+argon2 = "0.5"
+rand = "0.8"
+clap = { version = "4", features = ["derive"] }
+rpassword = "7"

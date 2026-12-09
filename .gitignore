@@ -1,0 +1,26 @@
+server/target/
+mvp/server/target/
+**/__pycache__/
+**/.venv/
+validation/tts/venv/
+validation/stt_public/_dl/
+*.pyc
+hidden_files/backups/
+**/.env
+mvp/server/data/
+
+# Goal workspace internals (not part of the public repo)
+files/
+hidden_files/
+# Runtime diagnostics log (regenerated on each server run)
+mvp/server/diagnostics.jsonl
+
+# Workspace-internal files (not part of the public repo)
+GOAL.md
+references/
+validation/.venv-stt/
+mvp/clients/android/android/build/
+
+# Large downloadable model files (re-download, do not commit)
+validation/tts/g2pW/
+validation/tts/voices/*.onnx

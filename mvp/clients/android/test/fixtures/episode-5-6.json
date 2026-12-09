@@ -1,0 +1,186 @@
+[
+  {
+    "session_id": "794aa1c3-7395-49eb-ad70-d1012cb6434b",
+    "beat_id": "B01",
+    "next_beat_id": "B02",
+    "text": "阳谷县有个武大郎，他是武松的哥哥。\n武松背上小包袱，拿起一根哨棒，高高兴兴出发啦——脚步咚咚咚！\n如果是你出门，你想带上什么呀？",
+    "audio_url": "/api/audio/B01.wav",
+    "choices": [
+      {
+        "id": "no",
+        "label": "不能喝"
+      },
+      {
+        "id": "yes",
+        "label": "能喝"
+      },
+      {
+        "id": "grownup",
+        "label": "长大了才能喝"
+      }
+    ],
+    "is_end": false,
+    "fallback": false
+  },
+  {
+    "session_id": "794aa1c3-7395-49eb-ad70-d1012cb6434b",
+    "beat_id": "B02",
+    "next_beat_id": "B03",
+    "text": "对啦，不能喝！\n你说得真对。\n武松走到山下小酒店，门口贴着一张大纸，写着“三碗不过冈”。",
+    "audio_url": "/api/audio/B02.wav",
+    "choices": [
+      {
+        "id": "wait",
+        "label": "听店家的话，等天亮"
+      },
+      {
+        "id": "go",
+        "label": "现在就上山"
+      },
+      {
+        "id": "rest",
+        "label": "先在店里歇一会儿，天亮再走"
+      }
+    ],
+    "is_end": false,
+    "fallback": false
+  },
+  {
+    "session_id": "794aa1c3-7395-49eb-ad70-d1012cb6434b",
+    "beat_id": "B03",
+    "next_beat_id": "B04",
+    "text": "哇，你选了等天亮，真小心！\n店家急得直摆手，说：“天快黑啦，景阳冈上有大老虎，别上山！\n武松谢谢店家，可他抬头看看天，说：“太阳还没落呢，我快快走，咚咚咚！",
+    "audio_url": "/api/audio/B03.wav",
+    "choices": [
+      {
+        "id": "wind",
+        "label": "学风声：呼——呼——"
+      },
+      {
+        "id": "tiger",
+        "label": "学老虎叫：嗷呜——"
+      },
+      {
+        "id": "bird",
+        "label": "学小鸟叫"
+      }
+    ],
+    "is_end": false,
+    "fallback": false
+  },
+  {
+    "session_id": "794aa1c3-7395-49eb-ad70-d1012cb6434b",
+    "beat_id": "B04",
+    "next_beat_id": "B05",
+    "text": "呼——呼——哇，你学得比大风还像！\n武松慢慢地走上景阳冈，天越来越暗，风在他耳朵边呼——呼——地吹。\n要记住哦，酒是大人才喝的，小朋友不能喝酒，喝了会头晕、会生病；",
+    "audio_url": "/api/audio/B04.wav",
+    "choices": [
+      {
+        "id": "hide",
+        "label": "躲到大石头后面"
+      },
+      {
+        "id": "stick",
+        "label": "拿起哨棒自保"
+      },
+      {
+        "id": "shout",
+        "label": "大声喊大人"
+      }
+    ],
+    "is_end": false,
+    "fallback": false
+  },
+  {
+    "session_id": "794aa1c3-7395-49eb-ad70-d1012cb6434b",
+    "beat_id": "B05",
+    "next_beat_id": "B06",
+    "text": "对，先躲起来！\n你说得跟武松一样聪明。\n草丛里沙——沙——动了一下，嗷呜——一只大老虎跳了出来，个子好大好大。",
+    "audio_url": "/api/audio/B05.wav",
+    "choices": [
+      {
+        "id": "knocked",
+        "label": "被武松打趴下了"
+      },
+      {
+        "id": "scared",
+        "label": "它害怕了"
+      },
+      {
+        "id": "shout",
+        "label": "它听到喊声，吓跑了"
+      }
+    ],
+    "is_end": false,
+    "fallback": false
+  },
+  {
+    "session_id": "794aa1c3-7395-49eb-ad70-d1012cb6434b",
+    "beat_id": "B06",
+    "next_beat_id": "B07",
+    "text": "对啦，就是被武松打趴下了！\n老虎猛扑过来，武松机灵一闪——躲开啦，举起哨棒咚！\n打中老虎，老虎趴下了。",
+    "audio_url": "/api/audio/B06.wav",
+    "choices": [
+      {
+        "id": "warn",
+        "label": "告诉大家山上有老虎"
+      },
+      {
+        "id": "eat",
+        "label": "回家吃饭"
+      },
+      {
+        "id": "thanks",
+        "label": "先谢谢猎户叔叔"
+      }
+    ],
+    "is_end": false,
+    "fallback": false
+  },
+  {
+    "session_id": "794aa1c3-7395-49eb-ad70-d1012cb6434b",
+    "beat_id": "B07",
+    "next_beat_id": "B08",
+    "text": "对！\n你说得对——山上有大老虎，要告诉大家！\n天亮了，武松平平安安地走下山，一步、一步，慢慢地走。",
+    "audio_url": "/api/audio/B07.wav",
+    "choices": [
+      {
+        "id": "again",
+        "label": "再讲一遍"
+      },
+      {
+        "id": "tomorrow",
+        "label": "明天再讲"
+      },
+      {
+        "id": "retell",
+        "label": "我来讲给妈妈听"
+      }
+    ],
+    "is_end": false,
+    "fallback": false
+  },
+  {
+    "session_id": "794aa1c3-7395-49eb-ad70-d1012cb6434b",
+    "beat_id": "B08",
+    "next_beat_id": null,
+    "text": "遇到危险要大声喊大人，不一个人进山。小朋友不能喝酒。武松勇敢又机灵，用哨棒把老虎打趴下，老虎逃进深山啦，要不要再讲一遍？",
+    "audio_url": "/api/audio/B08.wav",
+    "choices": [
+      {
+        "id": "again",
+        "label": "再讲一遍"
+      },
+      {
+        "id": "tomorrow",
+        "label": "明天再讲"
+      },
+      {
+        "id": "retell",
+        "label": "我来讲给妈妈听"
+      }
+    ],
+    "is_end": true,
+    "fallback": false
+  }
+]

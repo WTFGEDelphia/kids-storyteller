@@ -1,0 +1,772 @@
+//! Wu Song fights the tiger — kids AI storytelling MVP server (slice 3).
+//!
+//! Axum + Tokio. World file: SOURCE_BIBLE v0.2 (mvp/content/world.json).
+//! One Qwen chat call per turn (B01–B07); B08 is a fixed scripted closing
+//! with no model call. Rule fixes from the validated Python run
+//! (validation/validate_wusong_golden_rulefix.py) are enforced here:
+//! retry-once + hard-trim to 3 sentences, alcohol explanation by rule,
+//! banned-term interception with safe fallback narration.
+//!
+//! Slice 3: sessions + turns persist in SQLite (`data/wusong.db`,
+//! migrations in `migrations/`, applied on startup). Sessions survive a
+//! server restart with beat progress intact. Device-token auth
+//! (Authorization: Bearer) guards every session/turn/audio endpoint;
+//! /api/health and static web files stay public. Token issue/revoke is a
+//! CLI subcommand gated by the Argon2id parent password (see cli.rs).
+//!
+//! Env:
+//! WORLD_PATH default../content/world.json
+//! AUDIO_DIR default../content/audio/
+//! WEB_DIR default../clients/web/
+//! PORT default 8080
+//! DATABASE_PATH default data/wusong.db
+//! QWEN_BASE_URL default http://100.72.217.1:18000/v1
+//! QWEN_MODEL default qwen4-35b-a3b
+//! QWEN_API_KEY required for live narration (never hardcoded, never logged)
+//! TUNNEL_PROXY optional; else derived from HTTPS_PROXY (:3128 ->:3130)
+
+mod auth;
+mod cli;
+mod db;
+mod qwen;
+mod rules;
+mod world;
+
+use axum::{
+extract::{Path, State},
+http::{header, StatusCode},
+middleware,
+response::{IntoResponse, Response},
+routing::{get, post},
+Json, Router,
+};
+use clap::Parser;
+use qwen::{system_prompt_for_beat, QwenClient, QwenConfig};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, sync::Arc, time::Instant};
+use tokio::sync::RwLock;
+use tower_http::cors::CorsLayer;
+use tower_http::services::ServeDir;
+use tracing::{info, warn};
+use uuid::Uuid;
+use world::World;
+
+#[derive(Debug, Clone)]
+struct Session {
+id: String,
+story_id: String,
+version: String,
+current_beat_id: String,
+age_band: String,
+finished: bool,
+/// Mirrors the DB row_version (optimistic concurrency, slice 3).
+row_version: i64,
+/// (beat_id, choice_id, choice_text) — choices never change the main line.
+history: Vec<(String, Option<String>, Option<String>)>,
+/// Last 6 exchanges for the model context window: (role, text).
+chat_history: Vec<(String, String)>,
+}
+
+struct AppState {
+world: World,
+audio_dir: String,
+qwen: QwenClient,
+db: db::DbPool,
+sessions: RwLock<HashMap<String, Session>>,
+}
+
+type SharedState = Arc<AppState>;
+
+// ---------- request / response types ----------
+
+#[derive(Debug, Deserialize)]
+struct CreateSessionReq {
+age_band: String,
+}
+
+#[derive(Debug, Serialize)]
+struct CreateSessionResp {
+session_id: String,
+story_id: String,
+version: String,
+current_beat_id: String,
+age_band: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionInfo {
+session_id: String,
+story_id: String,
+version: String,
+age_band: String,
+current_beat_id: String,
+finished: bool,
+row_version: i64,
+turns: i64,
+created_at: i64,
+updated_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct TurnReq {
+#[serde(default)]
+choice_id: Option<String>,
+#[serde(default)]
+choice_text: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ChoiceOut {
+id: String,
+label: String,
+}
+
+#[derive(Debug, Serialize)]
+struct TurnResp {
+session_id: String,
+beat_id: String,
+next_beat_id: Option<String>,
+text: String,
+audio_url: String,
+choices: Vec<ChoiceOut>,
+is_end: bool,
+fallback: bool,
+#[serde(skip_serializing_if = "is_false")]
+intercepted: bool,
+#[serde(skip_serializing_if = "is_false")]
+scripted: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+!*b
+}
+
+#[derive(Debug, Serialize)]
+struct ErrorResp {
+error: String,
+}
+
+fn err(status: StatusCode, msg: &str) -> Response {
+(status, Json(ErrorResp { error: msg.to_string()})).into_response()
+}
+
+// ---------- auth middleware (slice 3) ----------
+
+/// Require `Authorization: Bearer <device-token>` on protected routes.
+/// Only the SHA-256 hash is ever compared (see db::verify_token_hash);
+/// the raw token never reaches a log. Missing/invalid/expired/revoked
+/// tokens get 401. /api/health and static files are NOT behind this.
+async fn require_token(
+State(state): State<SharedState>,
+req: axum::http::Request<axum::body::Body>,
+next: middleware::Next,
+) -> Response {
+let token = req
+.headers()
+.get(header::AUTHORIZATION)
+.and_then(|v| v.to_str().ok())
+.and_then(auth::bearer_token);
+match token {
+Some(t) => {
+let hash = auth::sha256_hex(&t);
+match db::verify_token_hash(&state.db, &hash).await {
+Ok(Some(_)) => next.run(req).await,
+Ok(None) => err(
+StatusCode::UNAUTHORIZED,
+"unauthorized: invalid, expired or revoked device token",
+),
+Err(e) => {
+warn!("token verification db error: {}", e);
+err(StatusCode::INTERNAL_SERVER_ERROR, "auth lookup failed")
+}
+}
+}
+None => err(
+StatusCode::UNAUTHORIZED,
+"unauthorized: missing Authorization: Bearer <token>",
+),
+}
+}
+
+// ---------- session loading (slice 3) ----------
+
+/// Rebuild an in-memory Session from its DB row + last 3 turns.
+/// chat_history is reconstructed exactly as post_turn builds it, so a
+/// resumed session keeps the same model context window.
+async fn load_session_from_db(
+pool: &db::DbPool,
+row: db::SessionRow,
+story_id: &str,
+) -> Result<Session, sqlx::Error> {
+let turns = db::last_turns(pool, &row.id, 3).await?;
+let mut chat_history: Vec<(String, String)> = Vec::new();
+let mut history: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+for t in &turns {
+let choice: serde_json::Value =
+serde_json::from_str(&t.choices).unwrap_or(serde_json::json!({}));
+let cid = choice
+.get("choice_id")
+.and_then(|v| v.as_str())
+.map(|s| s.to_string());
+let ctext = choice
+.get("choice_text")
+.and_then(|v| v.as_str())
+.map(|s| s.to_string());
+history.push((t.beat_id.clone(), cid, ctext.clone()));
+chat_history.push((
+"user".to_string(),
+match &ctext {
+Some(t) => format!("孩子说：{}", t),
+None => "孩子想继续听故事。".to_string(),
+},
+));
+chat_history.push(("assistant".to_string(), t.narration_text.clone()));
+}
+Ok(Session {
+id: row.id,
+story_id: story_id.to_string(),
+version: row.story_version,
+current_beat_id: row.current_beat,
+age_band: row.age_band,
+finished: row.finished!= 0,
+row_version: row.row_version,
+history,
+chat_history,
+})
+}
+
+/// Get a session from the in-memory cache, loading from SQLite on a miss
+/// (i.e. after a server restart). Returns Ok(None) if it exists nowhere.
+async fn get_or_load_session(
+state: &SharedState,
+session_id: &str,
+) -> Result<Option<Session>, sqlx::Error> {
+if let Some(s) = state.sessions.read().await.get(session_id) {
+return Ok(Some(s.clone()));
+}
+let Some(row) = db::get_session(&state.db, session_id).await? else {
+return Ok(None);
+};
+let session = load_session_from_db(&state.db, row, &state.world.story_id).await?;
+state
+.sessions
+.write()
+.await
+.insert(session_id.to_string(), session.clone());
+Ok(Some(session))
+}
+
+// ---------- handlers ----------
+
+async fn health(State(state): State<SharedState>) -> Json<serde_json::Value> {
+Json(serde_json::json!({
+"status": "ok",
+"story": state.world.story_id,
+"version": state.world.version,
+"model": state.qwen.config.model,
+}))
+}
+
+async fn create_session(
+State(state): State<SharedState>,
+Json(req): Json<CreateSessionReq>,
+) -> Response {
+if req.age_band!= "3-4" && req.age_band!= "5-6" {
+return err(
+StatusCode::BAD_REQUEST,
+"age_band must be \"3-4\" or \"5-6\"",
+);
+}
+let id = Uuid::new_v4().to_string();
+// Persist first so a crash between DB and memory cannot lose the session.
+if let Err(e) = db::insert_session(&state.db, &id, &req.age_band, &state.world.version).await
+{
+warn!("failed to persist new session {}: {}", id, e);
+return err(StatusCode::INTERNAL_SERVER_ERROR, "failed to create session");
+}
+let session = Session {
+id: id.clone(),
+story_id: state.world.story_id.clone(),
+version: state.world.version.clone(),
+current_beat_id: "B01".to_string(),
+age_band: req.age_band.clone(),
+finished: false,
+row_version: 0,
+history: Vec::new(),
+chat_history: Vec::new(),
+};
+state.sessions.write().await.insert(id.clone(), session);
+info!(session_id = %id, age_band = %req.age_band, "session created");
+Json(CreateSessionResp {
+session_id: id,
+story_id: state.world.story_id.clone(),
+version: state.world.version.clone(),
+current_beat_id: "B01".to_string(),
+age_band: req.age_band,
+})
+.into_response()
+}
+
+async fn get_session(
+State(state): State<SharedState>,
+Path(session_id): Path<String>,
+) -> Response {
+match get_or_load_session(&state, &session_id).await {
+Ok(Some(s)) => {
+let turns = db::count_turns(&state.db, &session_id).await.unwrap_or(0);
+let (created_at, updated_at) =
+match db::get_session(&state.db, &session_id).await {
+Ok(Some(row)) => (row.created_at, row.updated_at),
+_ => (0, 0),
+};
+Json(SessionInfo {
+session_id: s.id,
+story_id: s.story_id,
+version: s.version,
+age_band: s.age_band,
+current_beat_id: s.current_beat_id,
+finished: s.finished,
+row_version: s.row_version,
+turns,
+created_at,
+updated_at,
+})
+.into_response()
+}
+Ok(None) => err(StatusCode::NOT_FOUND, "session not found"),
+Err(e) => {
+warn!("session lookup db error: {}", e);
+err(StatusCode::INTERNAL_SERVER_ERROR, "session lookup failed")
+}
+}
+}
+
+async fn post_turn(
+State(state): State<SharedState>,
+Path(session_id): Path<String>,
+Json(req): Json<TurnReq>,
+) -> Response {
+let started = Instant::now();
+// Load from SQLite on a miss (server restart resume path).
+match get_or_load_session(&state, &session_id).await {
+Ok(Some(_)) => {}
+Ok(None) => return err(StatusCode::NOT_FOUND, "session not found"),
+Err(e) => {
+warn!("session load db error: {}", e);
+return err(StatusCode::INTERNAL_SERVER_ERROR, "session lookup failed");
+}
+}
+let mut sessions = state.sessions.write().await;
+let Some(session) = sessions.get_mut(&session_id) else {
+return err(StatusCode::NOT_FOUND, "session not found");
+};
+if session.finished {
+return err(StatusCode::CONFLICT, "session finished (story ended at B08)");
+}
+let beat_id = session.current_beat_id.clone();
+let age_band = session.age_band.clone();
+let Some(beat) = state.world.beat(&beat_id).cloned() else {
+return err(StatusCode::INTERNAL_SERVER_ERROR, "world file has no such beat");
+};
+// Record the choice (it never changes the main line, per SOURCE_BIBLE §7).
+session
+.history
+.push((beat_id.clone(), req.choice_id.clone(), req.choice_text.clone()));
+let choice_label = req
+.choice_text
+.clone()
+.or_else(|| {
+req.choice_id.as_ref().and_then(|cid| {
+beat.choices
+.for_age_band(&age_band)
+.iter()
+.find(|c| &c.id == cid)
+.map(|c| c.text.clone())
+})
+});
+// Clone what the model call needs, then drop the lock while awaiting.
+let chat_history: Vec<(String, String)> = session.chat_history.clone();
+drop(sessions);
+
+let canonical_alcohol = state.world.canonical_alcohol_explanation().to_string();
+let mut fallback = false;
+let mut intercepted = false;
+let mut scripted = false;
+
+let text: String;
+if beat.scripted_closing || beat.id == "B08" {
+// Rule fix 2: B08 closing is fixed scripted text, NO model call.
+scripted = true;
+text = state.world.scripted_closing().to_string();
+info!(session_id = %session_id, beat_id = %beat_id, "B08 scripted closing, no model call");
+} else {
+let system = system_prompt_for_beat(&state.world, &beat, &age_band, choice_label.as_deref());
+let user = match &choice_label {
+Some(t) => format!("孩子（{}岁档）说：{}", age_band, t),
+None => format!("孩子（{}岁档）想继续听故事。", age_band),
+};
+// Exactly ONE Qwen call per turn; a second call only if the first
+// attempt exceeds 3 sentences (retry-once rule).
+let mut attempts = 0;
+let mut generated: Option<String> = None;
+let mut call_error: Option<String> = None;
+match state.qwen.chat(&system, &chat_history, &user).await {
+Ok(t) => {
+attempts = 1;
+generated = Some(t);
+}
+Err(e) => call_error = Some(e),
+}
+if let Some(t) = &generated {
+if rules::sentence_count(t) > 3 {
+// Rule fix 1a: retry once with explicit "最多三句".
+let retry_system = system.clone() + "
+";
+match state.qwen.chat(&retry_system, &chat_history, &user).await {
+Ok(rt) if!rt.trim().is_empty() => {
+attempts = 2;
+generated = Some(rt);
+}
+Ok(_) => {
+warn!(session_id = %session_id, beat_id = %beat_id, "retry returned empty content; keeping first attempt");
+}
+Err(e) => {
+warn!(session_id = %session_id, beat_id = %beat_id, "retry failed ({}); keeping first attempt", e);
+}
+}
+}
+}
+let raw = match generated {
+Some(t) => t,
+None => {
+// Qwen error / timeout / empty content -> world-file fallback.
+fallback = true;
+let e = call_error.unwrap_or_else(|| "unknown Qwen error".to_string());
+warn!(session_id = %session_id, beat_id = %beat_id, "Qwen call failed ({}); using world-file fallback narration", e);
+beat.narration_text.clone()
+}
+};
+// Rule fix 1b + 3: hard-trim to 3 sentences, alcohol explanation.
+let (mut fixed, trim_fired, alcohol_fired) =
+rules::apply_rules(&raw, &canonical_alcohol);
+if trim_fired || alcohol_fired {
+info!(session_id = %session_id, beat_id = %beat_id, attempts = attempts, trim = trim_fired, alcohol_rule = alcohol_fired, "rule fixes applied");
+}
+// Banned-term interception: replace the whole turn with the safe
+// world-file narration and log it. No banned term in the response.
+if let Some(term) = rules::find_banned_term(&fixed, &state.world.banned_terms) {
+warn!(session_id = %session_id, beat_id = %beat_id, term = term, "BANNED TERM intercepted; replacing turn with safe fallback narration");
+intercepted = true;
+let (safe, _, _) =
+rules::apply_rules(&beat.narration_text, &canonical_alcohol);
+fixed = safe;
+}
+if fixed.trim().is_empty() {
+// Last resort: never return an empty text.
+fallback = true;
+let (safe, _, _) =
+rules::apply_rules(&beat.narration_text, &canonical_alcohol);
+fixed = safe;
+}
+text = fixed;
+}
+
+// Advance along the fixed main line B01..B08; choices do not branch.
+let next_beat_id = beat.next_beat_id.clone();
+let is_end = next_beat_id.is_none();
+let choices: Vec<ChoiceOut> = if is_end {
+// B08: no next beat — offer the beat's own closing choices
+// (再讲一遍 / 明天再讲) so the client can offer a replay.
+beat.choices
+.for_age_band(&age_band)
+.iter()
+.map(|c| ChoiceOut { id: c.id.clone(), label: c.text.clone()})
+.collect()
+} else {
+state
+.world
+.beat(next_beat_id.as_ref().unwrap())
+.map(|nb| {
+nb.choices
+.for_age_band(&age_band)
+.iter()
+.map(|c| ChoiceOut { id: c.id.clone(), label: c.text.clone()})
+.collect()
+})
+.unwrap_or_default()
+};
+
+let wall_ms = started.elapsed().as_millis() as i64;
+
+// Commit the turn: persist to SQLite FIRST (turn row + optimistic
+// session update in one transaction), then update in-memory state.
+// If the DB commit fails, the session is NOT advanced.
+let mut sessions = state.sessions.write().await;
+if let Some(session) = sessions.get_mut(&session_id) {
+let choices_json = match (&req.choice_id, &choice_label) {
+(None, None) => "{}".to_string(),
+(cid, ctext) => serde_json::json!({
+"choice_id": cid,
+"choice_text": ctext,
+})
+.to_string(),
+};
+match db::commit_turn(
+&state.db,
+&session_id,
+session.row_version,
+&beat_id,
+&text,
+&choices_json,
+fallback,
+wall_ms,
+next_beat_id.as_deref(),
+is_end,
+)
+.await
+{
+Ok(true) => {
+session.row_version += 1;
+}
+Ok(false) => {
+warn!(session_id = %session_id, beat_id = %beat_id, "optimistic row_version conflict; turn not committed");
+return err(
+StatusCode::CONFLICT,
+"session was modified concurrently; retry the turn",
+);
+}
+Err(e) => {
+warn!(session_id = %session_id, beat_id = %beat_id, "failed to persist turn: {}", e);
+return err(StatusCode::INTERNAL_SERVER_ERROR, "failed to persist turn");
+}
+}
+session.chat_history.push(("user".to_string(), match &choice_label {
+Some(t) => format!("孩子说：{}", t),
+None => "孩子想继续听故事。".to_string(),
+}));
+session.chat_history.push(("assistant".to_string(), text.clone()));
+if session.chat_history.len() > 6 {
+let excess = session.chat_history.len() - 6;
+session.chat_history.drain(..excess);
+}
+match &next_beat_id {
+Some(nb) => session.current_beat_id = nb.clone(),
+None => {
+session.finished = true;
+}
+}
+}
+drop(sessions);
+
+info!(
+session_id = %session_id, beat_id = %beat_id,
+next_beat_id =?next_beat_id, wall_ms = wall_ms,
+fallback = fallback, intercepted = intercepted, scripted = scripted,
+sentences = rules::sentence_count(&text),
+"turn done"
+);
+Json(TurnResp {
+session_id: session_id.clone(),
+beat_id: beat_id.clone(),
+next_beat_id,
+text,
+audio_url: format!("/api/audio/{}.wav", beat_id),
+choices,
+is_end,
+fallback,
+intercepted,
+scripted,
+})
+.into_response()
+}
+
+async fn serve_audio(
+State(state): State<SharedState>,
+Path(beat): Path<String>,
+) -> Response {
+// Only B01..B08 are valid; anything else is 404.
+let beat_id = beat.trim_end_matches(".wav");
+let valid = state.world.beat(beat_id).is_some()
+&& beat_id.len() == 3
+&& beat_id.starts_with('B');
+if!valid {
+return err(StatusCode::NOT_FOUND, "unknown beat");
+}
+let path = std::path::Path::new(&state.audio_dir).join(format!("{}.wav", beat_id));
+match tokio::fs::read(&path).await {
+Ok(bytes) => (
+StatusCode::OK,
+[("content-type", "audio/wav")],
+bytes,
+)
+.into_response(),
+Err(_) => err(StatusCode::NOT_FOUND, "audio not found for this beat"),
+}
+}
+
+async fn root_fallback(State(state): State<SharedState>) -> Response {
+// If the web client is built, this route is never reached for "/" —
+// ServeDir handles it. This is the fallback message when it is absent.
+let _ = state;
+Json(serde_json::json!({
+"status": "ok",
+"message": "web client is not built yet",
+"api": {
+"health": "GET /api/health",
+"create_session": "POST /api/sessions (Bearer token)",
+"get_session": "GET /api/sessions/{id} (Bearer token)",
+"turn": "POST /api/sessions/{id}/turns (Bearer token)",
+"audio": "GET /api/audio/{beat}.wav (Bearer token)"
+}
+}))
+.into_response()
+}
+
+fn load_world(path: &str) -> World {
+let data = std::fs::read_to_string(path).unwrap_or_else(|e| {
+eprintln!("FATAL: cannot read world file {}: {}", path, e);
+std::process::exit(1);
+});
+serde_json::from_str(&data).unwrap_or_else(|e| {
+eprintln!("FATAL: cannot parse world file {}: {}", path, e);
+std::process::exit(1);
+})
+}
+
+#[tokio::main]
+async fn main() {
+let cli_args = cli::Cli::parse();
+if let Some(cmd) = cli_args.command {
+// CLI mode: token / parent-password management, no server.
+match cli::run_cli(cmd).await {
+Ok(()) => std::process::exit(0),
+Err(e) => {
+eprintln!("error: {}", e);
+std::process::exit(1);
+}
+}
+}
+run_server().await;
+}
+
+async fn run_server() {
+tracing_subscriber::fmt()
+.with_env_filter(
+std::env::var("RUST_LOG").unwrap_or_else(|_| "wusong_story_server=info".to_string()),
+)
+.init();
+
+let world_path =
+std::env::var("WORLD_PATH").unwrap_or_else(|_| "../content/world.json".to_string());
+let audio_dir =
+std::env::var("AUDIO_DIR").unwrap_or_else(|_| "../content/audio/".to_string());
+let web_dir =
+std::env::var("WEB_DIR").unwrap_or_else(|_| "../clients/web/".to_string());
+let port: u16 = std::env::var("PORT")
+.ok()
+.and_then(|p| p.parse().ok())
+.unwrap_or(8080);
+
+let world = load_world(&world_path);
+let qwen_config = QwenConfig::from_env();
+if!qwen_config.has_key() {
+warn!("QWEN_API_KEY is not set — turns will use world-file fallback narration until it is set");
+}
+
+// Slice 3: open SQLite + apply forward-only migrations, then record
+// this world-file version (path + SHA-256 of file bytes).
+let pool = db::open_and_migrate().await.unwrap_or_else(|e| {
+eprintln!("FATAL: cannot open database: {}", e);
+std::process::exit(1);
+});
+let world_bytes = std::fs::read(&world_path).unwrap_or_default();
+let world_hash = auth::sha256_hex_bytes(&world_bytes);
+if let Err(e) = db::record_story_version(&pool, &world.version, &world_path, &world_hash).await
+{
+eprintln!("FATAL: cannot record story version: {}", e);
+std::process::exit(1);
+}
+info!(
+world = %world_path,
+story = %world.story_id,
+version = %world.version,
+beats = world.beats.len(),
+audio_dir = %audio_dir,
+web_dir = %web_dir,
+db = %db::db_path(),
+world_sha256 = %world_hash,
+qwen_base = %qwen_config.base_url,
+qwen_model = %qwen_config.model,
+qwen_proxy = %qwen_config.proxy_log,
+qwen_diag_log = %qwen_config.diag_log.as_deref().unwrap_or("(file logging disabled)"),
+"starting server"
+);
+let qwen = match QwenClient::new(qwen_config) {
+Ok(c) => c,
+Err(e) => {
+eprintln!("FATAL: cannot build Qwen HTTP client: {}", e);
+std::process::exit(1);
+}
+};
+let state = Arc::new(AppState {
+world,
+audio_dir,
+qwen,
+db: pool,
+sessions: RwLock::new(HashMap::new()),
+});
+
+let web_index = std::path::Path::new(&web_dir).join("index.html");
+let web_present = web_index.exists();
+
+// Protected routes: every session/turn/audio endpoint requires a
+// device token. /api/health and static files stay public.
+let protected = Router::new()
+.route("/api/sessions", post(create_session))
+.route("/api/sessions/{id}", get(get_session))
+.route("/api/sessions/{id}/turns", post(post_turn))
+.route("/api/audio/{beat}", get(serve_audio))
+.layer(middleware::from_fn_with_state(
+state.clone(),
+require_token,
+));
+
+let mut router = Router::new()
+.route("/api/health", get(health))
+.merge(protected);
+if!web_present {
+// No web client built: "/" answers with a JSON message (stateful
+// handler, so it must be registered before with_state supplies state).
+router = router.route("/", get(root_fallback));
+info!(web_dir = %web_dir, "web client not built yet; / returns a JSON message");
+}
+let mut app: Router<()> = router.layer(CorsLayer::permissive()).with_state(state);
+if web_present {
+// Serve the built web client (index.html at /, assets below it).
+// API routes above take precedence; this only catches other paths.
+app = app.fallback_service(ServeDir::new(&web_dir));
+info!(web_dir = %web_dir, "serving web client static files");
+}
+
+let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
+.await
+.unwrap_or_else(|e| {
+eprintln!("FATAL: cannot bind 0.0.0.0:{}: {}", port, e);
+std::process::exit(1);
+});
+info!("listening on 0.0.0.0:{}", port);
+axum::serve(listener, app)
+.with_graceful_shutdown(shutdown_signal())
+.await
+.unwrap_or_else(|e| {
+eprintln!("server error: {}", e);
+std::process::exit(1);
+});
+}
+
+async fn shutdown_signal() {
+tokio::signal::ctrl_c()
+.await
+.expect("failed to install Ctrl+C handler");
+info!("shutdown signal received");
+}
