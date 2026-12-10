@@ -1,0 +1,353 @@
+/* 武松打虎 · 儿童 AI 讲故事 Web 客户端
+ * 目标：大字体、大按钮、高对比，桌面和手机都能用。
+ * 颜色：暖黄底 + 深棕字，按钮用高对比的深绿 / 橙色。 */
+
+:root {
+  --bg: #fff7e6;
+  --surface: #ffffff;
+  --text: #2b2118;
+  --muted: #6b5d4f;
+  --accent: #1f7a4d;        /* 主按钮绿 */
+  --accent-dark: #155c39;
+  --choice: #e8590c;        /* 选择按钮橙 */
+  --choice-dark: #c24a08;
+  --border: #e0cfa8;
+  --safety-bg: #fff3cd;
+  --safety-border: #e6a700;
+  --error-bg: #fdecea;
+  --error-border: #d93025;
+  --radius: 18px;
+}
+
+* { box-sizing: border-box; }
+
+html { font-size: 20px; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  line-height: 1.6;
+  -webkit-text-size-adjust: 100%;
+}
+
+.app {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 16px 20px 32px;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.hidden { display: none !important; }
+
+/* ---------- 顶栏 ---------- */
+.app-header { text-align: center; margin-bottom: 8px; }
+.app-header h1 {
+  font-size: 2.4rem;
+  margin: 0.4rem 0 0;
+  line-height: 1.2;
+}
+.subtitle { color: var(--muted); font-size: 1rem; margin: 0.2rem 0 0; }
+
+/* ---------- 通用按钮 ---------- */
+.btn {
+  font-family: inherit;
+  font-size: 1.25rem;
+  font-weight: 700;
+  border: none;
+  border-radius: var(--radius);
+  padding: 16px 24px;
+  min-height: 64px;
+  cursor: pointer;
+  width: 100%;
+  touch-action: manipulation;
+}
+.btn:active { transform: scale(0.98); }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+.btn-primary {
+  background: var(--accent);
+  color: #fff;
+  box-shadow: 0 4px 0 var(--accent-dark);
+}
+.btn-primary:active { box-shadow: 0 2px 0 var(--accent-dark); }
+
+.btn-secondary {
+  background: var(--surface);
+  color: var(--text);
+  border: 3px solid var(--border);
+  min-height: 56px;
+  font-size: 1.1rem;
+}
+
+.btn-big { font-size: 1.5rem; padding: 20px 24px; min-height: 76px; }
+
+/* ---------- 开始画面 ---------- */
+.cover { text-align: center; margin: 12px 0 4px; }
+.cover-emoji { font-size: 5rem; line-height: 1.1; }
+.cover-text { font-size: 1.25rem; margin: 12px 0; }
+
+.age-picker { border: none; padding: 0; margin: 20px 0; }
+.age-picker legend {
+  font-size: 1.25rem;
+  font-weight: 700;
+  text-align: center;
+  width: 100%;
+  margin-bottom: 12px;
+}
+.age-options {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+.age-btn {
+  font-family: inherit;
+  background: var(--surface);
+  border: 3px solid var(--border);
+  border-radius: var(--radius);
+  padding: 18px 10px;
+  min-height: 96px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: var(--text);
+}
+.age-btn .age-num { font-size: 1.5rem; font-weight: 800; }
+.age-btn .age-desc { font-size: 0.95rem; color: var(--muted); }
+.age-btn.selected {
+  border-color: var(--accent);
+  background: #e6f4ec;
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.health-line { text-align: center; color: var(--muted); font-size: 0.95rem; margin: 14px 0 0; }
+.health-line.ok { color: var(--accent); font-weight: 700; }
+.health-line.bad { color: var(--error-border); font-weight: 700; }
+
+/* ---------- 错误提示 ---------- */
+.error-box {
+  background: var(--error-bg);
+  border: 3px solid var(--error-border);
+  border-radius: var(--radius);
+  padding: 16px 20px;
+  margin: 12px 0;
+}
+.error-title { font-size: 1.3rem; font-weight: 800; margin: 0 0 8px; }
+.error-hint { margin: 6px 0; font-size: 1.05rem; }
+.error-hint code {
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 1px 6px;
+  font-size: 0.95rem;
+}
+.error-box .btn { margin-top: 10px; }
+
+/* ---------- 讲故事画面 ---------- */
+.progress { margin: 8px 0 4px; }
+.progress-text { font-size: 1.15rem; font-weight: 700; margin-bottom: 6px; }
+.progress-bar {
+  height: 14px;
+  background: #efe3c2;
+  border-radius: 999px;
+  overflow: hidden;
+}
+.progress-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 999px;
+  transition: width 0.4s ease;
+}
+
+.offline-tag {
+  display: inline-block;
+  background: #eee;
+  border: 2px solid #999;
+  border-radius: 999px;
+  padding: 2px 12px;
+  font-size: 0.95rem;
+  font-weight: 700;
+  margin: 8px 0 0;
+}
+
+.story-text {
+  background: var(--surface);
+  border: 3px solid var(--border);
+  border-radius: var(--radius);
+  padding: 24px 22px;
+  font-size: 1.5rem;
+  line-height: 1.8;
+  margin: 16px 0;
+  min-height: 180px;
+}
+.story-text p { margin: 0 0 0.8em; }
+.story-text p:last-child { margin-bottom: 0; }
+
+.audio-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 4px 0 8px;
+}
+.btn-audio {
+  width: auto;
+  flex: 0 0 auto;
+  background: #2b6cb0;
+  color: #fff;
+  box-shadow: 0 4px 0 #1e4e80;
+  padding: 12px 28px;
+  min-height: 60px;
+}
+.audio-state { font-size: 1rem; color: var(--muted); }
+
+.voice-row { margin-top: 12px; }
+.btn-voice {
+  background: #6b46c1;
+  color: #fff;
+  box-shadow: 0 4px 0 #4c3290;
+  min-height: 60px;
+  font-size: 1.15rem;
+}
+.voice-result {
+  background: #ede9fe;
+  border: 2px solid #6b46c1;
+  border-radius: 12px;
+  padding: 12px 16px;
+  font-size: 1.1rem;
+  margin: 10px 0 0;
+}
+.voice-note { color: var(--muted); font-size: 0.95rem; margin: 8px 0 0; text-align: center; }
+
+.choices {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin: 20px 0 8px;
+}
+.choice-btn {
+  background: var(--choice);
+  color: #fff;
+  box-shadow: 0 4px 0 var(--choice-dark);
+  text-align: left;
+  padding: 18px 22px;
+  font-size: 1.3rem;
+  line-height: 1.4;
+}
+.choice-btn:active { box-shadow: 0 2px 0 var(--choice-dark); }
+.choice-btn.matched {
+  outline: 4px solid #2b2118;
+  outline-offset: 2px;
+}
+
+.turn-hint { text-align: center; color: var(--muted); font-size: 1.05rem; margin: 8px 0 0; }
+
+/* ---------- 结尾画面 ---------- */
+#screen-end h2 { text-align: center; font-size: 1.8rem; margin: 8px 0 0; }
+#screen-end .story-text { min-height: 0; }
+.safety-box {
+  background: var(--safety-bg);
+  border: 3px solid var(--safety-border);
+  border-radius: var(--radius);
+  padding: 18px 22px;
+  margin: 16px 0 24px;
+}
+.safety-title { font-size: 1.2rem; font-weight: 800; margin: 0 0 6px; }
+.safety-line {
+  font-size: 1.4rem;
+  font-weight: 800;
+  line-height: 1.6;
+  margin: 4px 0;
+}
+
+/* ---------- 家长设置：设备令牌（slice 3） ---------- */
+.token-box {
+  background: var(--surface);
+  border: 3px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  margin: 20px 0 0;
+  text-align: left;
+}
+.token-box summary {
+  font-size: 1.15rem;
+  font-weight: 800;
+  cursor: pointer;
+}
+.token-prompt { font-size: 1.05rem; margin: 10px 0; }
+.token-label { display: block; font-weight: 700; margin: 8px 0 4px; }
+.token-input {
+  width: 100%;
+  font-family: inherit;
+  font-size: 1.05rem;
+  padding: 12px 14px;
+  border: 3px solid var(--border);
+  border-radius: 12px;
+}
+.token-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-top: 12px;
+}
+.token-actions .btn { min-height: 56px; font-size: 1.05rem; }
+
+/* ---------- 页脚 ---------- */
+.app-footer {
+  margin-top: auto;
+  padding-top: 28px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+/* ---------- 手机小屏 ---------- */
+@media (max-width: 480px) {
+  html { font-size: 18px; }
+  .app { padding: 12px 14px 24px; }
+  .app-header h1 { font-size: 2rem; }
+  .cover-emoji { font-size: 4rem; }
+  .story-text { font-size: 1.35rem; padding: 20px 16px; min-height: 150px; }
+  .age-options { gap: 10px; }
+  .btn-big { font-size: 1.35rem; }
+  .audio-row { flex-wrap: wrap; }
+  .btn-audio { flex: 1 1 100%; }
+}
+
+/* ---------- 家长设置：服务器地址（桌面壳新增，Web 客户端没有） ---------- */
+/* 与 .token-box 同一套样式：地址存在 localStorage 的 wusong_server_url 键。 */
+.server-box {
+  background: var(--surface);
+  border: 3px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  margin: 20px 0 0;
+  text-align: left;
+}
+.server-box summary {
+  font-size: 1.15rem;
+  font-weight: 800;
+  cursor: pointer;
+}
+.server-prompt { font-size: 1.05rem; margin: 10px 0; }
+.server-label { display: block; font-weight: 700; margin: 8px 0 4px; }
+.server-input {
+  width: 100%;
+  font-family: inherit;
+  font-size: 1.05rem;
+  padding: 12px 14px;
+  border: 3px solid var(--border);
+  border-radius: 12px;
+}
+.server-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-top: 12px;
+}
+.server-actions .btn { min-height: 56px; font-size: 1.05rem; }

@@ -63,6 +63,35 @@ jobs:
       - name: Syntax-check validation scripts
         run: python3 -m py_compile validation/*.py mvp/slice3-verify.py mvp/server/verify-e2e-fix.py
 
+  desktop:
+    name: Tauri desktop (Windows, unsigned)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: mvp/clients/desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: mvp/clients/desktop/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Type-check (svelte-check)
+        run: npm run check
+      - name: Build SvelteKit frontend
+        run: npm run build
+      - name: Verify build output
+        shell: bash
+        run: ./test/verify-build.sh
+      # Unsigned: no Apple Developer account, no Windows signing cert.
+      # windows-latest ships WebView2, so no extra system setup is needed.
+      # No TAURI_SIGNING_* variables are set, so the build stays unsigned.
+      - name: Build Tauri app (Windows, unsigned)
+        run: npm run tauri build
+
   macos-verify:
     name: macOS / iOS unsigned build verification
     runs-on: macos-latest
