@@ -206,23 +206,50 @@ body {
 }
 .audio-state { font-size: 1rem; color: var(--muted); }
 
-.voice-row { margin-top: 12px; }
-.btn-voice {
-  background: #6b46c1;
-  color: #fff;
-  box-shadow: 0 4px 0 #4c3290;
-  min-height: 60px;
-  font-size: 1.15rem;
+/* ---------- 自动播放 ---------- */
+.autoplay-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 12px 0 4px;
 }
-.voice-result {
-  background: #ede9fe;
-  border: 2px solid #6b46c1;
+.btn-autoplay {
+  width: auto;
+  flex: 0 0 auto;
+  background: #975a16;
+  color: #fff;
+  box-shadow: 0 4px 0 #744210;
+  padding: 12px 20px;
+  min-height: 56px;
+  font-size: 1.1rem;
+}
+.autoplay-hint { font-size: 1.05rem; color: var(--muted); }
+
+/* ---------- 随时说话 ---------- */
+.call-panel { margin-top: 14px; text-align: center; }
+.btn-talk {
+  background: #c53030;
+  color: #fff;
+  box-shadow: 0 4px 0 #9b2c2c;
+  min-height: 84px;
+  font-size: 1.4rem;
+  padding: 18px 34px;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.btn-talk.talking {
+  background: #9b2c2c;
+  box-shadow: 0 2px 0 #742a2a;
+}
+.call-status {
+  background: #f0fff4;
+  border: 2px solid #2f855a;
   border-radius: 12px;
   padding: 12px 16px;
   font-size: 1.1rem;
-  margin: 10px 0 0;
+  margin: 12px 0 0;
 }
-.voice-note { color: var(--muted); font-size: 0.95rem; margin: 8px 0 0; text-align: center; }
 
 .choices {
   display: flex;

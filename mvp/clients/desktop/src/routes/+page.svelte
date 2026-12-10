@@ -9,6 +9,7 @@
 		DEFAULT_SERVER_URL,
 		TOTAL_BEATS,
 		beatNumber,
+		blobToBase64,
 		checkHealth,
 		createSession,
 		fetchAudioObjectUrl,
@@ -16,6 +17,7 @@
 		getSession,
 		getStoredSessionId,
 		getToken,
+		postStt,
 		postTurn,
 		revokeAudioUrl,
 		setServerUrl,
@@ -49,15 +51,32 @@
 	let playDisabled = $state(true);
 	let playLabel = $state('🔊 播放');
 
-	// 语音（辅助）占位：与 Web 客户端同一规则，只高亮、不自动推进
-	let voiceMsg = $state('');
-	let voiceListening = $state(false);
-	let voiceSupported = $state(false);
-	let recognition = null;
-	const SpeechRecognition =
-		typeof window !== 'undefined'
-			? window.SpeechRecognition || window.webkitSpeechRecognition
-			: undefined;
+	// 自动播放（本 slice）：播完录音后等 3 秒，没人选、没人说话，
+	// 就自动提交默认选项（本年龄档的第 1 个）当作普通轮次。
+	// B08 是结尾，不自动推进。点选、按住说话、关掉自动播都会取消倒计时。
+	const AUTOPLAY_DELAY_MS = 3000;
+	const AUTOPLAY_NO_AUDIO_DELAY_MS = 10000; // 没录音/播不出来时也别卡住
+	let autoplayOn = $state(true);
+	let autoplayTimer = null;
+	let autoplayCountdown = null;
+	let autoplayRemaining = $state(0);
+	let autoplayHint = $state('');
+	let audioEnded = false;
+
+	// 随时说话（本 slice 常驻）：按住大按钮说话，松开就发，故事里任何
+	// 时候都能说。命中选项就推进，没命中当聊天回一句，不推进故事；
+	// 没听清就不调模型，只提示再说一遍。需要 MediaRecorder +
+	// getUserMedia（Tauri webview 里与浏览器同一套 API）。
+	let callStatus = $state('按住下面那个按钮说话，松开我就听见啦。');
+	let talkDisabled = $state(false);
+	let talkRecording = $state(false);
+	let callRecorder = null;
+	let callChunks = [];
+	let callStream = null;
+	let callRecording = false;
+	let callStopTimer = null;
+	let callDiscard = false;
+	let callPausedAudio = false;
 
 	// 家长设置：设备令牌
 	let tokenInput = $state('');
@@ -188,14 +207,13 @@
 		}
 	}
 
-	async function doPostTurn(choiceId, choiceText) {
+	async function doPostTurn(choiceId, choiceText, childText) {
 		if (!sessionId) return;
+		clearAutoplayTimer(); // 新一轮开始：上一轮的自动推进倒计时作废
 		currentChoices = [];
 		turnLoading = true;
-		voiceMsg = '';
-		setVoiceButtonDefault();
 		try {
-			const data = await postTurn(sessionId, choiceId, choiceText);
+			const data = await postTurn(sessionId, choiceId, choiceText, childText);
 			renderTurn(data);
 		} catch (e) {
 			turnLoading = false;
@@ -218,9 +236,17 @@
 		isFallback = !!data.fallback;
 
 		if (data.is_end) {
+			clearAutoplayTimer();
 			renderEnd(data);
 			return;
 		}
+
+		// 这轮的回话放完了（setupAudio 会自动播放），轮到孩子说/选：
+		// 想说话就按住麦克风，不想说就等 3 秒，故事自己继续讲。
+		callStatus = data.free_speech
+			? '小雅姐姐说完啦，到你说，按住说话；不想说就等一会儿，故事自己会继续讲。'
+			: '讲到下一节啦，到你说，按住说话；不想说就等一会儿，故事自己会继续讲。';
+		talkDisabled = false;
 
 		storySentences = splitSentences(data.text);
 		setupAudio(data.audio_url);
@@ -249,11 +275,14 @@
 	// ============ 音频（带 Bearer 取 blob 再播放，绝不把 token 放 URL） ============
 	async function setupAudio(audioUrl) {
 		if (!audioEl) return;
+		audioEnded = false;
 		if (!audioUrl) {
 			revokeAudioUrl();
 			audioEl.removeAttribute('src');
 			audioState = '本节没有录音，只看文字讲';
 			playDisabled = true;
+			// 没录音也别卡住：给足读文字的时间，再自动继续。
+			scheduleAutoplay(AUTOPLAY_NO_AUDIO_DELAY_MS);
 			return;
 		}
 		playDisabled = false;
@@ -267,6 +296,7 @@
 				tokenInvalid();
 			} else {
 				audioState = '录音加载失败，先看文字讲吧';
+				scheduleAutoplay(AUTOPLAY_NO_AUDIO_DELAY_MS);
 			}
 			return;
 		}
@@ -278,6 +308,7 @@
 				})
 				.catch(() => {
 					audioState = '点“播放”听小雅姐姐讲';
+					scheduleAutoplay(AUTOPLAY_NO_AUDIO_DELAY_MS);
 				});
 		}
 	}
@@ -304,77 +335,220 @@
 	function onAudioEnded() {
 		playLabel = '🔊 再听一遍';
 		audioState = '播完了，可以再听一遍';
+		audioEnded = true;
+		// 录音播完：给 3 秒选/说话，没人动就自动继续讲下一节。
+		scheduleAutoplay(AUTOPLAY_DELAY_MS);
 	}
 
 	function onAudioPaused() {
 		if (playLabel !== '🔊 再听一遍') playLabel = '🔊 播放';
 	}
 
-	// ============ 语音（辅助）：占位实现，不做完整 STT ============
-	// 锁定决策：语音是辅助，主交互永远是按钮。语音只做一次识别，
-	// 命中某个选项时高亮该选项、由孩子自己点按钮确认；
-	// 听不清 / 没命中 / 置信度低时，直接提示点按钮，绝不猜、绝不自动推进。
-	function setVoiceButtonDefault() {
-		voiceSupported = !!SpeechRecognition;
+	// ============ 自动播放 ============
+	function clearAutoplayTimer() {
+		if (autoplayTimer) {
+			clearTimeout(autoplayTimer);
+			autoplayTimer = null;
+		}
+		if (autoplayCountdown) {
+			clearInterval(autoplayCountdown);
+			autoplayCountdown = null;
+		}
+		autoplayHint = '';
 	}
 
-	function matchChoice(transcript) {
-		const t = transcript.replace(/\s+/g, '');
-		if (!t) return null;
-		return (
-			currentChoices.find((c) => {
-				const label = String(c.label).replace(/\s+/g, '');
-				return label && (label.includes(t) || t.includes(label));
-			}) || null
-		);
-	}
-
-	function toggleVoice() {
-		if (!SpeechRecognition) return;
-		if (voiceListening && recognition) {
-			recognition.stop();
+	function updateAutoplayHint() {
+		if (!autoplayTimer || !currentChoices.length) {
+			autoplayHint = '';
 			return;
 		}
-		recognition = new SpeechRecognition();
-		recognition.lang = 'zh-CN';
-		recognition.interimResults = false;
-		recognition.maxAlternatives = 1;
-		voiceListening = true;
-		voiceMsg = '正在听，请说出你的选择……';
+		autoplayHint =
+			autoplayRemaining +
+			' 秒后继续讲：' +
+			currentChoices[0].label +
+			'（不想等就点下面的按钮，或按住说话）';
+	}
 
-		recognition.onresult = (event) => {
-			const result = event.results[0][0];
-			const transcript = result.transcript || '';
-			const confidence = result.confidence;
-			voiceListening = false;
-			if (!transcript.trim() || (typeof confidence === 'number' && confidence < 0.5)) {
-				voiceMsg = '没听清，请点下面的按钮选一个吧。';
+	function scheduleAutoplay(delayMs) {
+		clearAutoplayTimer();
+		if (!autoplayOn || !currentChoices.length || currentBeatId === 'B08') return;
+		autoplayRemaining = Math.max(1, Math.round(delayMs / 1000));
+		autoplayCountdown = setInterval(() => {
+			autoplayRemaining -= 1;
+			if (autoplayRemaining <= 0) {
+				clearInterval(autoplayCountdown);
+				autoplayCountdown = null;
+			} else {
+				updateAutoplayHint();
+			}
+		}, 1000);
+		autoplayTimer = setTimeout(() => {
+			clearAutoplayTimer();
+			if (!currentChoices.length || !sessionId) return;
+			const def = currentChoices[0];
+			doPostTurn(def.id, def.label);
+		}, delayMs);
+		updateAutoplayHint(); // 注意：timer 赋值后再刷新提示，hint 函数会检查 timer
+	}
+
+	function setAutoplayOn(on) {
+		autoplayOn = !!on;
+		if (!autoplayOn) {
+			clearAutoplayTimer();
+		} else if (audioEnded && currentChoices.length) {
+			// 录音已经播完了才打开：直接排 3 秒倒计时。
+			scheduleAutoplay(AUTOPLAY_DELAY_MS);
+		}
+	}
+
+	// ============ 随时说话（MediaRecorder + 服务端 STT，与 Web 客户端同一流程） ============
+	function resumePausedAudio() {
+		if (!callPausedAudio) return;
+		callPausedAudio = false;
+		if (audioEl && audioEl.src && audioEl.paused) {
+			const attempt = audioEl.play();
+			if (attempt && attempt.catch) attempt.catch(() => {});
+		}
+	}
+
+	function audioFormatOf(blob) {
+		const mime = blob.type || 'audio/webm';
+		return mime.includes('mp4') || mime.includes('m4a')
+			? 'm4a'
+			: mime.includes('ogg')
+				? 'ogg'
+				: mime.includes('mp3')
+					? 'mp3'
+					: 'webm';
+	}
+
+	function stopCallRecording() {
+		if (callStopTimer) {
+			clearTimeout(callStopTimer);
+			callStopTimer = null;
+		}
+		if (callRecorder && callRecorder.state !== 'inactive') {
+			try {
+				callRecorder.stop();
+			} catch {
+				/* already stopped */
+			}
+		}
+	}
+
+	async function sendCallVoice(blob) {
+		if (!sessionId || !currentBeatId) {
+			callStatus = '请先开始讲故事，再说话。';
+			return;
+		}
+		talkDisabled = true;
+		callStatus = '正在听写，请稍等……';
+		try {
+			const audioBase64 = await blobToBase64(blob);
+			const data = await postStt(sessionId, currentBeatId, audioBase64, audioFormatOf(blob));
+			const transcript = (data.transcript || '').trim();
+			if (data.matched_choice_id && !data.fallback) {
+				// 命中选项：当作选了它，讲下一节（和点按钮一样推进故事）。
+				const choice = currentChoices.find((c) => c.id === data.matched_choice_id);
+				callStatus = '你说的是：“' + transcript + '”，正在讲下一节……';
+				await doPostTurn(data.matched_choice_id, choice ? choice.label : transcript);
+			} else if (transcript) {
+				// 没命中选项：自由说话——服务端在本节内回一句，不推进故事。
+				callStatus = '你说的是：“' + transcript + '”，小雅姐姐想一想……';
+				await doPostTurn(null, null, transcript);
+			} else {
+				// 没听清：不调模型，不推进，只提示再说一遍；录音续上。
+				callStatus = '没听清，再说一遍。';
+				resumePausedAudio();
+				talkDisabled = false;
+			}
+		} catch (e) {
+			if (e && e.status === 401) {
+				tokenInvalid();
+				callStatus = '令牌无效，请家长重新输入令牌。';
+			} else {
+				callStatus = '语音服务暂时不可用，请点下面的按钮选一个吧。';
+			}
+			resumePausedAudio();
+			talkDisabled = false;
+		}
+	}
+
+	async function startCallRecording() {
+		if (!navigator.mediaDevices || !window.MediaRecorder) {
+			callStatus = '此设备不支持语音，请点下面的按钮选一个吧。';
+			return;
+		}
+		if (callRecording) return;
+		// 插话先停下正在放的录音，也取消本轮的自动推进倒计时。
+		clearAutoplayTimer();
+		if (audioEl && !audioEl.paused) {
+			audioEl.pause();
+			callPausedAudio = true;
+		}
+		let stream;
+		try {
+			stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+		} catch {
+			callStatus = '打不开麦克风（可能没给权限），请点下面的按钮选一个吧。';
+			return;
+		}
+		callStream = stream;
+		callChunks = [];
+		let recorder;
+		try {
+			const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+				? 'audio/webm;codecs=opus'
+				: '';
+			recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+		} catch {
+			stream.getTracks().forEach((t) => t.stop());
+			callStatus = '录音启动失败，请点下面的按钮选一个吧。';
+			return;
+		}
+		callRecorder = recorder;
+		recorder.ondataavailable = (event) => {
+			if (event.data && event.data.size) callChunks.push(event.data);
+		};
+		recorder.onstop = () => {
+			callRecording = false;
+			callRecorder = null;
+			talkRecording = false;
+			stream.getTracks().forEach((t) => t.stop());
+			if (callDiscard) {
+				callDiscard = false;
+				callChunks = [];
 				return;
 			}
-			const matched = matchChoice(transcript);
-			if (matched) {
-				voiceMsg = '你说的是：“' + transcript + '”→ 点下面高亮的按钮确认。';
-				document.querySelectorAll('.choice-btn').forEach((btn) => {
-					btn.classList.toggle('matched', btn.dataset.choiceId === matched.id);
-				});
-			} else {
-				voiceMsg =
-					'你说的是：“' + transcript + '”，没找到对应的选项，请点下面的按钮选一个吧。';
+			const blob = new Blob(callChunks, { type: recorder.mimeType || 'audio/webm' });
+			callChunks = [];
+			if (blob.size) sendCallVoice(blob);
+			else {
+				callStatus = '没录到声音，再按住说一遍。';
+				resumePausedAudio();
+				talkDisabled = false;
 			}
 		};
-		recognition.onerror = () => {
-			voiceListening = false;
-			voiceMsg = '语音没听清，请点下面的按钮选一个吧。';
-		};
-		recognition.onend = () => {
-			if (voiceListening) voiceListening = false;
+		recorder.onerror = () => {
+			callRecording = false;
+			callRecorder = null;
+			talkRecording = false;
+			stream.getTracks().forEach((t) => t.stop());
+			callStatus = '语音没听清，再说一遍。';
+			resumePausedAudio();
+			talkDisabled = false;
 		};
 		try {
-			recognition.start();
+			recorder.start();
 		} catch {
-			voiceListening = false;
-			voiceMsg = '语音启动失败，请点下面的按钮选一个吧。';
+			stream.getTracks().forEach((t) => t.stop());
+			callStatus = '录音启动失败，请点下面的按钮选一个吧。';
+			return;
 		}
+		callRecording = true;
+		talkRecording = true;
+		callStatus = '正在听……松开就发过去。（最多 10 秒）';
+		callStopTimer = setTimeout(stopCallRecording, 10000);
 	}
 
 	// ============ 家长设置 ============
@@ -425,6 +599,11 @@
 	}
 
 	function again() {
+		clearAutoplayTimer();
+		if (callRecording) {
+			callDiscard = true;
+			stopCallRecording();
+		}
 		sessionId = null;
 		storeSessionId('');
 		refreshStoredSession();
@@ -440,7 +619,6 @@
 		refreshStoredSession();
 		refreshTokenUi();
 		refreshServerUi();
-		setVoiceButtonDefault();
 		doCheckHealth();
 	});
 </script>
@@ -607,24 +785,44 @@
 				<span class="audio-state">{audioState}</span>
 			</div>
 
-			<div class="voice-row">
+			<div class="autoplay-row">
 				<button
-					class="btn btn-voice"
+					class="btn btn-autoplay"
 					type="button"
-					disabled={!voiceSupported}
-					onclick={toggleVoice}
+					onclick={() => setAutoplayOn(!autoplayOn)}
 				>
-					{!voiceSupported
-						? '🎤 此浏览器不支持语音'
-						: voiceListening
-							? '🎤 正在听……点一下停止'
-							: '🎤 语音（辅助）'}
+					{autoplayOn ? '⏸ 自动继续：开' : '▶ 自动继续：关'}
 				</button>
-				{#if voiceMsg}
-					<p class="voice-result">{voiceMsg}</p>
+				{#if autoplayHint}
+					<span class="autoplay-hint">{autoplayHint}</span>
 				{/if}
 			</div>
-			<p class="voice-note">语音只是帮忙，点下面的按钮才是讲故事哦。</p>
+
+			<!-- 随时说话：按住说话，故事里任何时候都能说。语音命中选项就讲
+			     下一节；没命中就当聊天回一句，不推进故事；没听清就再说一遍。
+			     按钮一直都在，随时可以点；不想说话也不用点，播完等一会儿
+			     故事自己会继续讲。 -->
+			<div class="call-panel">
+				<button
+					class="btn btn-talk"
+					class:talking={talkRecording}
+					type="button"
+					disabled={talkDisabled}
+					onpointerdown={(event) => {
+						event.preventDefault();
+						if (!callRecording) startCallRecording();
+					}}
+					onpointerup={(event) => {
+						event.preventDefault();
+						stopCallRecording();
+					}}
+					onpointerleave={() => stopCallRecording()}
+					onpointercancel={() => stopCallRecording()}
+				>
+					{talkRecording ? '🎤 正在听……松开说话' : '🎤 按住说话'}
+				</button>
+				<p class="call-status">{callStatus}</p>
+			</div>
 
 			<div class="choices" role="group" aria-label="请选择">
 				{#each currentChoices as choice, idx}
@@ -665,7 +863,7 @@
 	{/if}
 
 	<footer class="app-footer">
-		<p>故事来源：《水浒传》景阳冈武松打虎 · 改编版 v0.2 · 语音为辅助，按钮为主</p>
+		<p>故事来源：《水浒传》景阳冈武松打虎 · 改编版 v0.2 · 随时可以说话插话，不想说话故事也会自己继续讲</p>
 	</footer>
 </div>
 

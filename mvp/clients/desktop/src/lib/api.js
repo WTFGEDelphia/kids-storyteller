@@ -155,11 +155,42 @@ export async function getSession(sessionId) {
 	return apiFetch('/api/sessions/' + encodeURIComponent(sessionId));
 }
 
-export async function postTurn(sessionId, choiceId, choiceText) {
+export async function postTurn(sessionId, choiceId, choiceText, childText) {
+	const body = { choice_id: choiceId, choice_text: choiceText };
+	// 自由说话：child_text 让服务端在本节内回一句，不推进故事；
+	// 不传时就是普通的选项轮次。
+	if (childText) body.child_text = childText;
 	return apiFetch('/api/sessions/' + encodeURIComponent(sessionId) + '/turns', {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ choice_id: choiceId, choice_text: choiceText })
+		body: JSON.stringify(body)
+	});
+}
+
+/** 录音转文字 + 拼音容错匹配：命中选项返回 matched_choice_id。 */
+export async function postStt(sessionId, beatId, audioBase64, format) {
+	return apiFetch('/api/stt', {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({
+			session_id: sessionId,
+			beat_id: beatId,
+			audio_base64: audioBase64,
+			format: format
+		})
+	});
+}
+
+/** 录音 Blob 转 base64（去掉 data: 前缀），供 postStt 用。 */
+export function blobToBase64(blob) {
+	return new Promise((resolve, reject) => {
+		const reader = new FileReader();
+		reader.onload = () => {
+			const dataUrl = String(reader.result || '');
+			resolve(dataUrl.slice(dataUrl.indexOf(',') + 1));
+		};
+		reader.onerror = () => reject(new Error('read blob failed'));
+		reader.readAsDataURL(blob);
 	});
 }
 
