@@ -42,6 +42,7 @@ routing::{get, post},
 Json, Router,
 };
 use clap::Parser;
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use qwen::{system_prompt_for_beat, QwenClient, QwenConfig};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc, time::Instant};
@@ -74,6 +75,11 @@ audio_dir: String,
 qwen: QwenClient,
 db: db::DbPool,
 sessions: RwLock<HashMap<String, Session>>,
+/// Slice C: faster-whisper sidecar base URL (env STT_SIDECAR_URL,
+/// default http://127.0.0.1:8765). The server only forwards audio there;
+/// if it is down, POST /api/stt answers 503 and the story flow is unaffected.
+stt_url: String,
+stt_client: reqwest::Client,
 }
 
 type SharedState = Arc<AppState>;
@@ -605,6 +611,123 @@ Err(_) => err(StatusCode::NOT_FOUND, "audio not found for this beat"),
 }
 }
 
+// ---------- slice C: server-side STT ----------
+
+/// Max decoded audio per STT request (2 MB, same as the sidecar). A short
+/// child utterance at 16 kHz mono is a few hundred KB; anything bigger is
+/// rejected before it reaches the model.
+const MAX_STT_AUDIO_BYTES: usize = 2_000_000;
+
+fn stt_format_valid(format: &str) -> bool {
+matches!(format, "wav" | "webm" | "mp3" | "ogg" | "m4a")
+}
+
+#[derive(Debug, Deserialize)]
+struct SttReq {
+#[serde(default)]
+session_id: Option<String>,
+#[serde(default)]
+beat_id: Option<String>,
+audio_base64: String,
+#[serde(default = "default_stt_format")]
+format: String,
+}
+
+fn default_stt_format() -> String {
+"wav".to_string()
+}
+
+/// POST /api/stt — forward one short recording to the faster-whisper
+/// sidecar and return transcript + matched choice + confidence.
+///
+/// Voice is auxiliary: the response only ever *highlights* a choice
+/// (`matched_choice_id`); the client must still wait for the child to tap
+/// a button. `fallback: true` means "show the buttons, do not guess".
+/// The sidecar being down is a 503 with a clear error — never a crash,
+/// never a story-flow failure. Audio is held only for this request: it is
+/// forwarded to the sidecar (which deletes its temp file after
+/// transcribing) and never written to disk or the DB here.
+async fn post_stt(State(state): State<SharedState>, Json(req): Json<SttReq>) -> Response {
+// Resolve beat + age band: from the session when one is given (the
+// session's current beat is the question being asked), else explicit.
+let mut age_band = "3-4".to_string();
+let mut beat_id = req.beat_id.clone();
+if let Some(sid) = &req.session_id {
+match get_or_load_session(&state, sid).await {
+Ok(Some(s)) => {
+age_band = s.age_band.clone();
+if beat_id.is_none() {
+beat_id = Some(s.current_beat_id.clone());
+}
+}
+Ok(None) => return err(StatusCode::NOT_FOUND, "session not found"),
+Err(e) => {
+warn!("stt session lookup db error: {}", e);
+return err(StatusCode::INTERNAL_SERVER_ERROR, "session lookup failed");
+}
+}
+}
+let Some(beat_id) = beat_id else {
+return err(StatusCode::BAD_REQUEST, "beat_id or session_id is required");
+};
+if state.world.beat(&beat_id).is_none() {
+return err(StatusCode::BAD_REQUEST, "unknown beat");
+}
+if !stt_format_valid(&req.format) {
+return err(StatusCode::BAD_REQUEST, "unsupported audio format");
+}
+let audio = match B64.decode(req.audio_base64.trim()) {
+Ok(b) => b,
+Err(_) => return err(StatusCode::BAD_REQUEST, "audio_base64 is not valid base64"),
+};
+if audio.is_empty() || audio.len() > MAX_STT_AUDIO_BYTES {
+return err(StatusCode::PAYLOAD_TOO_LARGE, "audio empty or over 2 MB decoded");
+}
+let sidecar_audio = B64.encode(&audio);
+let resp = state
+.stt_client
+.post(format!("{}/transcribe", state.stt_url))
+.json(&serde_json::json!({
+"audio_base64": sidecar_audio,
+"format": req.format,
+"beat_id": beat_id,
+"age_band": age_band,
+}))
+.send()
+.await;
+let resp = match resp {
+Ok(r) => r,
+Err(e) => {
+warn!("stt sidecar unreachable ({}); returning 503, story flow unaffected", e);
+return err(
+StatusCode::SERVICE_UNAVAILABLE,
+"stt_unavailable: voice service is down; please use the buttons",
+);
+}
+};
+if !resp.status().is_success() {
+let detail = resp.text().await.unwrap_or_default();
+warn!("stt sidecar error: {}; returning 503", detail);
+return err(
+StatusCode::SERVICE_UNAVAILABLE,
+"stt_unavailable: voice service failed; please use the buttons",
+);
+}
+match resp.json::<serde_json::Value>().await {
+Ok(mut v) => {
+v["stt_available"] = serde_json::json!(true);
+(Json(v)).into_response()
+}
+Err(e) => {
+warn!("stt sidecar bad response: {}", e);
+err(
+StatusCode::SERVICE_UNAVAILABLE,
+"stt_unavailable: voice service failed; please use the buttons",
+)
+}
+}
+}
+
 async fn root_fallback(State(state): State<SharedState>) -> Response {
 // If the web client is built, this route is never reached for "/" —
 // ServeDir handles it. This is the fallback message when it is absent.
@@ -617,7 +740,8 @@ Json(serde_json::json!({
 "create_session": "POST /api/sessions (Bearer token)",
 "get_session": "GET /api/sessions/{id} (Bearer token)",
 "turn": "POST /api/sessions/{id}/turns (Bearer token)",
-"audio": "GET /api/audio/{beat}.wav (Bearer token)"
+"audio": "GET /api/audio/{beat}.wav (Bearer token)",
+"stt": "POST /api/stt (Bearer token, audio_base64 + beat_id/session_id)"
 }
 }))
 .into_response()
@@ -709,12 +833,27 @@ eprintln!("FATAL: cannot build Qwen HTTP client: {}", e);
 std::process::exit(1);
 }
 };
+// Slice C: STT sidecar client. Localhost only, no proxy (an egress proxy
+// must never see raw child audio), 60 s timeout — small-model CPU
+// transcription of a short clip takes a few seconds.
+let stt_url = std::env::var("STT_SIDECAR_URL")
+.unwrap_or_else(|_| "http://127.0.0.1:8765".to_string());
+let stt_client = reqwest::Client::builder()
+.no_proxy()
+.timeout(std::time::Duration::from_secs(60))
+.build()
+.unwrap_or_else(|e| {
+eprintln!("FATAL: cannot build STT HTTP client: {}", e);
+std::process::exit(1);
+});
 let state = Arc::new(AppState {
 world,
 audio_dir,
 qwen,
 db: pool,
 sessions: RwLock::new(HashMap::new()),
+stt_url,
+stt_client,
 });
 
 let web_index = std::path::Path::new(&web_dir).join("index.html");
@@ -727,6 +866,7 @@ let protected = Router::new()
 .route("/api/sessions/{id}", get(get_session))
 .route("/api/sessions/{id}/turns", post(post_turn))
 .route("/api/audio/{beat}", get(serve_audio))
+.route("/api/stt", post(post_stt))
 .layer(middleware::from_fn_with_state(
 state.clone(),
 require_token,
@@ -770,4 +910,25 @@ tokio::signal::ctrl_c()
 .await
 .expect("failed to install Ctrl+C handler");
 info!("shutdown signal received");
+}
+
+#[cfg(test)]
+mod stt_tests {
+use super::*;
+
+#[test]
+fn stt_format_gate() {
+assert!(stt_format_valid("wav"));
+assert!(stt_format_valid("webm"));
+assert!(stt_format_valid("mp3"));
+assert!(!stt_format_valid("exe"));
+assert!(!stt_format_valid(""));
+}
+
+#[test]
+fn stt_audio_size_gate() {
+assert_eq!(MAX_STT_AUDIO_BYTES, 2_000_000);
+assert_eq!(B64.decode("aGVsbG8=").unwrap().len(), 5);
+assert!(B64.decode("!!!not-base64!!!").is_err());
+}
 }

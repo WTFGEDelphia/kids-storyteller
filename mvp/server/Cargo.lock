@@ -2589,6 +2589,7 @@ version = "0.2.0"
 dependencies = [
  "argon2",
  "axum",
+ "base64 0.22.1",
  "clap",
  "rand 0.8.8",
  "regex",

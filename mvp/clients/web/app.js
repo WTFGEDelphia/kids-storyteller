@@ -458,16 +458,21 @@ els.audioPlayer.addEventListener("error", () => {
   els.audioState.textContent = "录音加载失败，先看文字讲吧";
 });
 
-// ============ 语音（辅助）：占位实现，不做完整 STT ============
-// 锁定决策：语音是辅助，主交互永远是按钮。语音只做一次识别，
-// 命中某个选项时高亮该选项、由孩子自己点按钮确认；
-// 听不清 / 没命中 / 置信度低时，直接提示点按钮，绝不猜、绝不自动推进。
-const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-let recognition = null;
+// ============ 语音（辅助）：服务端 STT（slice C） ============
+// 锁定决策：语音是辅助，主交互永远是按钮。点 🎤 录一段（最长 5 秒），
+// 音频经 POST /api/stt 发给 Rust server，由 faster-whisper sidecar 转录
+// 并做拼音容错匹配：命中某个选项时高亮该选项、由孩子自己点按钮确认；
+// 听不清 / 没命中 / 服务不可用时，直接提示点按钮，绝不猜、绝不自动推进。
+// 录音只在本次请求里传输，转录后即删，不存本地、不留服务端。
+// 需要浏览器支持 MediaRecorder + getUserMedia（localhost 安全上下文可用）。
+let mediaRecorder = null;
+let voiceChunks = [];
+let voiceStream = null;
 let voiceListening = false;
+let voiceStopTimer = null;
 
 function setVoiceButtonDefault() {
-  if (!SpeechRecognition) {
+  if (!navigator.mediaDevices || !window.MediaRecorder) {
     els.voiceBtn.textContent = "🎤 此浏览器不支持语音";
     els.voiceBtn.disabled = true;
     return;
@@ -481,68 +486,127 @@ function showVoiceMessage(text) {
   els.voiceResult.classList.remove("hidden");
 }
 
-function matchChoice(transcript) {
-  const t = transcript.replace(/\s+/g, "");
-  if (!t) return null;
-  return currentChoices.find((c) => {
-    const label = String(c.label).replace(/\s+/g, "");
-    return label && (label.includes(t) || t.includes(label));
-  }) || null;
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result || "");
+      resolve(dataUrl.slice(dataUrl.indexOf(",") + 1));
+    };
+    reader.onerror = () => reject(new Error("read blob failed"));
+    reader.readAsDataURL(blob);
+  });
 }
 
-els.voiceBtn.addEventListener("click", () => {
-  if (!SpeechRecognition) return;
-  if (voiceListening && recognition) {
-    recognition.stop();
+function stopVoiceRecording() {
+  if (voiceStopTimer) { clearTimeout(voiceStopTimer); voiceStopTimer = null; }
+  if (mediaRecorder && mediaRecorder.state !== "inactive") {
+    try { mediaRecorder.stop(); } catch (e) { /* already stopped */ }
+  }
+}
+
+async function sendVoiceToStt(blob) {
+  if (!sessionId || !currentBeatId) {
+    showVoiceMessage("请先开始讲故事，再用语音选。");
     return;
   }
-  recognition = new SpeechRecognition();
-  recognition.lang = "zh-CN";
-  recognition.interimResults = false;
-  recognition.maxAlternatives = 1;
-  voiceListening = true;
-  setVoiceButtonDefault();
-  showVoiceMessage("正在听，请说出你的选择……");
-
-  recognition.onresult = (event) => {
-    const result = event.results[0][0];
-    const transcript = result.transcript || "";
-    const confidence = result.confidence;
-    voiceListening = false;
-    setVoiceButtonDefault();
-    // 置信度低（<0.5）或无文本：不猜，直接回按钮。
-    if (!transcript.trim() || (typeof confidence === "number" && confidence < 0.5)) {
-      showVoiceMessage("没听清，请点下面的按钮选一个吧。");
-      return;
-    }
-    const matched = matchChoice(transcript);
-    if (matched) {
+  showVoiceMessage("正在听写，请稍等……");
+  try {
+    const audioBase64 = await blobToBase64(blob);
+    const mime = blob.type || "audio/webm";
+    const format = mime.includes("mp4") || mime.includes("m4a") ? "m4a"
+      : mime.includes("ogg") ? "ogg"
+      : mime.includes("mp3") ? "mp3" : "webm";
+    const data = await apiFetch("/api/stt", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        session_id: sessionId,
+        beat_id: currentBeatId,
+        audio_base64: audioBase64,
+        format: format,
+      }),
+    });
+    const transcript = (data.transcript || "").trim();
+    if (data.matched_choice_id && !data.fallback) {
       showVoiceMessage("你说的是：“" + transcript + "”→ 点下面高亮的按钮确认。");
       document.querySelectorAll(".choice-btn").forEach((btn) => {
-        btn.classList.toggle("matched", btn.dataset.choiceId === matched.id);
+        btn.classList.toggle("matched", btn.dataset.choiceId === data.matched_choice_id);
       });
-    } else {
+    } else if (transcript) {
       showVoiceMessage("你说的是：“" + transcript + "”，没找到对应的选项，请点下面的按钮选一个吧。");
+    } else {
+      showVoiceMessage("没听清，请点下面的按钮选一个吧。");
     }
+  } catch (e) {
+    if (e && e.status === 401) {
+      els.tokenStatus.textContent = "令牌无效或已过期/吊销，请家长重新粘贴有效的设备令牌。";
+      refreshTokenUi();
+      showVoiceMessage("令牌无效，请家长重新输入令牌。");
+    } else {
+      // 服务端 STT 不可用（503 等）也是同一条路：回按钮，不猜。
+      showVoiceMessage("语音服务暂时不可用，请点下面的按钮选一个吧。");
+    }
+  }
+}
+
+els.voiceBtn.addEventListener("click", async () => {
+  if (!navigator.mediaDevices || !window.MediaRecorder) return;
+  if (voiceListening) {
+    stopVoiceRecording();
+    return;
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    showVoiceMessage("打不开麦克风（可能没给权限），请点下面的按钮选一个吧。");
+    return;
+  }
+  voiceStream = stream;
+  voiceChunks = [];
+  let recorder;
+  try {
+    const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+      ? "audio/webm;codecs=opus" : "";
+    recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+  } catch (e) {
+    stream.getTracks().forEach((t) => t.stop());
+    showVoiceMessage("录音启动失败，请点下面的按钮选一个吧。");
+    return;
+  }
+  mediaRecorder = recorder;
+  recorder.ondataavailable = (event) => {
+    if (event.data && event.data.size) voiceChunks.push(event.data);
   };
-  recognition.onerror = () => {
+  recorder.onstop = () => {
     voiceListening = false;
+    mediaRecorder = null;
     setVoiceButtonDefault();
+    stream.getTracks().forEach((t) => t.stop());
+    const blob = new Blob(voiceChunks, { type: recorder.mimeType || "audio/webm" });
+    voiceChunks = [];
+    if (blob.size) sendVoiceToStt(blob);
+    else showVoiceMessage("没录到声音，请点下面的按钮选一个吧。");
+  };
+  recorder.onerror = () => {
+    voiceListening = false;
+    mediaRecorder = null;
+    setVoiceButtonDefault();
+    stream.getTracks().forEach((t) => t.stop());
     showVoiceMessage("语音没听清，请点下面的按钮选一个吧。");
   };
-  recognition.onend = () => {
-    if (voiceListening) {
-      voiceListening = false;
-      setVoiceButtonDefault();
-    }
-  };
   try {
-    recognition.start();
+    recorder.start();
   } catch (e) {
-    voiceListening = false;
-    setVoiceButtonDefault();
-    showVoiceMessage("语音启动失败，请点下面的按钮选一个吧。");
+    stream.getTracks().forEach((t) => t.stop());
+    showVoiceMessage("录音启动失败，请点下面的按钮选一个吧。");
+    return;
   }
+  voiceListening = true;
+  setVoiceButtonDefault();
+  showVoiceMessage("正在听，请说出你的选择……（最多 5 秒，点一下可提前停止）");
+  voiceStopTimer = setTimeout(stopVoiceRecording, 5000);
 });
 
 // ============ 年龄选择 / 开始 / 再讲一遍 ============

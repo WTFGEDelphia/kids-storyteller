@@ -27,6 +27,7 @@ cargo run --release # 或./target/release/wusong-story-server
 | `AUDIO_DIR` | `../content/audio/` | 节拍音频目录 |
 | `WEB_DIR` | `../clients/web/` | Web 客户端静态目录；不存在时 `/` 返回 JSON 提示 |
 | `PORT` | `8080` | 监听端口 |
+| `STT_SIDECAR_URL` | `http://127.0.0.1:8765` | faster-whisper sidecar 地址（slice C）；sidecar 不在时 `POST /api/stt` 返回 503，故事流程不受影响 |
 | `DATABASE_PATH` | `data/wusong.db` | SQLite 文件路径（gitignored，见“持久化”） |
 | `TUNNEL_PROXY` | （派生） | 显式指定 Tailscale 隧道代理；未设置时从 `HTTPS_PROXY` 把端口 3128 换成 3130 派生；都没有则直连 |
 | `RUST_LOG` | `wusong_story_server=info` | 日志级别 |
@@ -120,6 +121,7 @@ cd mvp/server
 - 未知会话 404；B08 讲完后会话结束，再调 turns 返回 409；并发写冲突返回 409。
 - 每轮成功后写 `turns` 行并推进 `sessions.current_beat` / `row_version`；写库失败返回 500 且会话不推进。
 - `GET /api/audio/{beat}.wav`（Bearer）→ 该节拍的 xiao_ya 音频（`audio/wav`）；未知节拍或缺文件返回 404。
+- `POST /api/stt`（Bearer，slice C 新增）`{"session_id"?,"beat_id"?,"audio_base64","format":"wav"|"webm"|"mp3"|"ogg"|"m4a"}` → 转发给 faster-whisper sidecar（`mvp/stt/`），返回 `{"transcript","transcript_simplified","matched_choice_id","matched_choice_text","matched_keyword","confidence","fallback","no_speech_prob","avg_logprob","duration_s","model","stt_available":true}`。`beat_id` 缺省时取会话当前节拍；`session_id` 与 `beat_id` 都没有时 400；音频解码后超过 2 MB 时 413；sidecar 不可用/转录失败时 **503** `{"error":"stt_unavailable: …"}`，故事流程不受影响。语音只高亮选项，绝不自动推进；`fallback:true` 表示没听清/没命中，客户端应出按钮。音频只在本次请求里转发，不写盘、不入库，sidecar 转录后即删临时文件。
 - `GET /` → Web 客户端（`index.html`）；未构建时返回 JSON 提示。
 - CORS：本地开发允许所有来源。
 - 无 token / token 失效时，所有受保护接口返回 **401**，响应体

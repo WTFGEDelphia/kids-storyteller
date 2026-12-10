@@ -1,0 +1,8 @@
+faster-whisper==1.2.1
+ctranslate2==4.9.2
+av==15.1.0
+opencc-python-reimplemented
+pypinyin
+# NOTE: av is pinned to 15.1.0 on purpose — av 19.x is incompatible with
+# faster-whisper 1.2.1 (`decode_audio` raises TypeError on
+# `metadata_errors`). Same versions as validation/.venv-stt (2026-12-09).
