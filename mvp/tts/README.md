@@ -25,6 +25,11 @@ curl -X POST http://127.0.0.1:8766/synthesize \
 ```
 
 First run creates `mvp/tts/.venv` and installs `requirements.txt`.
+Needs **Python >= 3.11** (onnxruntime 1.32 and transformers 5.27 do not
+support 3.10; on seclead the system python is 3.10 — use the vfox
+Python 3.12: `~/.vfox/cache/python/v-3.12.13/bin/python -m venv
+.venv`, then install `requirements.txt` + `g2pw` with that venv's pip,
+or run `start.sh` with that python first on `PATH`).
 
 ## Voice model
 

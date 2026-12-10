@@ -20,12 +20,17 @@ import re
 import sys
 import urllib.request
 
-BASE = "http://localhost:8080"
-STT = "http://127.0.0.1:8765"
+BASE = os.environ.get("BASE", "http://localhost:8080")
+STT = os.environ.get("STT_URL", "http://127.0.0.1:8765")
 TOKEN = os.environ["TOKEN"]
-WORLD = json.load(open(os.path.expanduser(
-    "~/workspace/goals/ai-storytelling-for-3-6-year-olds-water-margin/"
-    "mvp/content/world.json")))
+# world.json lives next to the server in the repo (mvp/content/); resolve
+# relative to this script so the check runs on any checkout (local VM,
+# seclead, ...). WORLD_PATH env overrides.
+WORLD_PATH = os.environ.get(
+    "WORLD_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "content", "world.json"),
+)
+WORLD = json.load(open(WORLD_PATH))
 STATIC = {b["id"]: b["narration_text"] for b in WORLD["beats"]}
 
 

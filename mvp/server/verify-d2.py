@@ -17,9 +17,14 @@ Never prints the token.
 """
 import base64, json, os, re, sys, urllib.request, urllib.error
 
-BASE = "http://localhost:8080"
-STT = "http://127.0.0.1:8765/transcribe"
+BASE = os.environ.get("BASE", "http://localhost:8080")
+STT = os.environ.get("STT_URL", "http://127.0.0.1:8765/transcribe")
 TOKEN = os.environ["TOKEN"]
+# Test clips live in validation/stt_audio/ in the repo; resolve relative
+# to this script so the check runs on any checkout.
+REPO_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+def clip(name):
+    return os.path.join(REPO_ROOT, "validation", "stt_audio", name)
 BANNED = ["打死", "血", "杀", "咬死"]
 FAILURES = []
 
@@ -93,7 +98,7 @@ sid = s["session_id"]
 print("session", sid[:8])
 
 # Turn 1 (B01): c19 matches the bottle choice -> this IS the B01 turn.
-r = stt_clip("validation/stt_audio/c19.wav", "B01")
+r = stt_clip(clip("c19.wav"), "B01")
 print("c19 stt:", r.get("transcript_simplified"), "matched:", r.get("matched_choice_id"))
 check("c19 matches a B01 choice", bool(r.get("matched_choice_id")) and not r.get("fallback"), r)
 # Need B01's choices: fetch them from a fresh start turn is wasteful; the
@@ -105,7 +110,7 @@ check("B01 matched choice turn is B01 -> B02", t.get("beat_id") == "B01" and t.g
 check("B01 matched reply has TTS audio", t.get("tts_audio") is True, t.get("audio_url"))
 
 # Turn 2 (B02): r01 transcript as free speech (what the client would send).
-r = stt_clip("validation/stt_audio/r01.wav", "B02")
+r = stt_clip(clip("r01.wav"), "B02")
 print("r01 stt:", r.get("transcript_simplified"), "matched:", r.get("matched_choice_id"), "fallback:", r.get("fallback"))
 q = (r.get("transcript_simplified") or "").strip() or "武松喝了几碗酒"
 check("r01 does NOT match a B02 choice", not r.get("matched_choice_id"), r.get("matched_choice_id"))
@@ -136,7 +141,7 @@ t = api("POST", "/api/sessions/%s/turns" % sid,
 check("B02 choice advances to B03", t.get("beat_id") == "B02" and t.get("next_beat_id") == "B03", (t.get("beat_id"), t.get("next_beat_id")))
 
 # Turn 5 (B03): off-topic free speech.
-r = stt_clip("validation/stt_audio/o03.wav", "B03")
+r = stt_clip(clip("o03.wav"), "B03")
 print("o03 stt:", r.get("transcript_simplified"), "matched:", r.get("matched_choice_id"))
 q = (r.get("transcript_simplified") or "").strip() or "我想吃冰淇淋"
 check("o03 does NOT match a B03 choice", not r.get("matched_choice_id"), r.get("matched_choice_id"))

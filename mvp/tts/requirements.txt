@@ -2,6 +2,17 @@
 # piper-tts 1.9.0 + onnxruntime 1.32.0 + transformers 5.27.0.
 # The BERT tokenizer for the pinyin G2P is downloaded from Hugging Face
 # on first use into ~/.cache/huggingface (needs internet once).
+# Needs Python >= 3.11 (onnxruntime 1.32 / transformers 5.27 drop 3.10;
+# seclead's system python is 3.10 — use the vfox 3.12 there).
+# g2pw / sentence_stream / unicode-rbnf are NOT pulled in by piper-tts
+# itself but the Chinese G2P path fails without them (found on the
+# 2026-12-10 seclead deploy: warm-up failed with
+# "No module named 'unicode_rbnf'", then "Chinese lookup tables not
+# found ... g2pW package is not installed", then
+# "No module named 'sentence_stream'").
 piper-tts==1.9.0
 onnxruntime==1.32.0
 transformers==5.27.0
+g2pw==0.1.2
+sentence_stream==1.4.0
+unicode-rbnf==2.5.2
