@@ -24,6 +24,8 @@
 //! QWEN_MODEL default qwen4-35b-a3b
 //! QWEN_API_KEY required for live narration (never hardcoded, never logged)
 //! TUNNEL_PROXY optional; else derived from HTTPS_PROXY (:3128 ->:3130)
+//! TTS_SIDECAR_URL default http://127.0.0.1:8766 (Piper xiao_ya sidecar)
+//! TTS_CACHE_DIR default data/tts-cache (per-turn audio, gitignored)
 
 mod auth;
 mod cli;
@@ -31,6 +33,7 @@ mod db;
 mod ingest;
 mod qwen;
 mod rules;
+mod tts;
 mod world;
 
 use axum::{
@@ -50,6 +53,7 @@ use tokio::sync::RwLock;
 use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 use tracing::{info, warn};
+use tts::TtsClient;
 use uuid::Uuid;
 use world::World;
 
@@ -80,6 +84,12 @@ sessions: RwLock<HashMap<String, Session>>,
 /// if it is down, POST /api/stt answers 503 and the story flow is unaffected.
 stt_url: String,
 stt_client: reqwest::Client,
+/// Slice D1: Piper TTS sidecar (env TTS_SIDECAR_URL, default
+/// http://127.0.0.1:8766) + per-turn audio cache dir (env TTS_CACHE_DIR,
+/// default data/tts-cache). If synthesis fails, the turn still succeeds
+/// with the static beat audio; TTS never breaks the story.
+tts: TtsClient,
+tts_cache_dir: String,
 }
 
 type SharedState = Arc<AppState>;
@@ -135,6 +145,9 @@ beat_id: String,
 next_beat_id: Option<String>,
 text: String,
 audio_url: String,
+/// Slice D1: true when audio_url is per-turn TTS audio of this exact
+/// text; false when it fell back to the static beat recording.
+tts_audio: bool,
 choices: Vec<ChoiceOut>,
 is_end: bool,
 fallback: bool,
@@ -372,6 +385,7 @@ return err(StatusCode::CONFLICT, "session finished (story ended at B08)");
 }
 let beat_id = session.current_beat_id.clone();
 let age_band = session.age_band.clone();
+let version = session.version.clone();
 let Some(beat) = state.world.beat(&beat_id).cloned() else {
 return err(StatusCode::INTERNAL_SERVER_ERROR, "world file has no such beat");
 };
@@ -565,9 +579,55 @@ session.finished = true;
 }
 drop(sessions);
 
+// Slice D1: per-turn TTS — synthesize the exact displayed text so the
+// audio always matches the page. Cache by (version, beat, text); a
+// cache hit (e.g. the fixed B08 scripted closing) never re-synthesizes.
+// Synthesis failure falls back to the static beat audio; the turn
+// already committed above, so TTS can never break it.
+let tts_started = Instant::now();
+let tts_key = tts::cache_key(&version, &beat_id, &text);
+let tts_file = tts::cache_path(&state.tts_cache_dir, &tts_key);
+let (audio_url, tts_audio) = if tts_file.exists() {
+info!(session_id = %session_id, beat_id = %beat_id, "tts cache hit");
+(format!("/api/audio/tts/{}.wav", tts_key), true)
+} else {
+match tokio::time::timeout(
+std::time::Duration::from_secs(10),
+state.tts.synthesize(&text),
+)
+.await
+{
+Ok(Ok(bytes)) => {
+// Write temp + rename so a concurrent read never sees a half file.
+let tmp = tts_file.with_extension("wav.tmp");
+let written = match tokio::fs::write(&tmp, &bytes).await {
+Ok(()) => tokio::fs::rename(&tmp, &tts_file).await.is_ok(),
+Err(_) => false,
+};
+if written {
+(format!("/api/audio/tts/{}.wav", tts_key), true)
+} else {
+warn!(session_id = %session_id, beat_id = %beat_id, "tts cache write failed; static audio fallback");
+let _ = tokio::fs::remove_file(&tmp).await;
+(format!("/api/audio/{}.wav", beat_id), false)
+}
+}
+Ok(Err(e)) => {
+warn!(session_id = %session_id, beat_id = %beat_id, "tts synthesis failed ({}); static audio fallback", e);
+(format!("/api/audio/{}.wav", beat_id), false)
+}
+Err(_) => {
+warn!(session_id = %session_id, beat_id = %beat_id, "tts synthesis timed out (10s); static audio fallback");
+(format!("/api/audio/{}.wav", beat_id), false)
+}
+}
+};
+let tts_ms = tts_started.elapsed().as_millis() as i64;
+
 info!(
 session_id = %session_id, beat_id = %beat_id,
 next_beat_id =?next_beat_id, wall_ms = wall_ms,
+tts_ms = tts_ms, tts_audio = tts_audio,
 fallback = fallback, intercepted = intercepted, scripted = scripted,
 sentences = rules::sentence_count(&text),
 "turn done"
@@ -577,7 +637,8 @@ session_id: session_id.clone(),
 beat_id: beat_id.clone(),
 next_beat_id,
 text,
-audio_url: format!("/api/audio/{}.wav", beat_id),
+audio_url,
+tts_audio,
 choices,
 is_end,
 fallback,
@@ -608,6 +669,32 @@ bytes,
 )
 .into_response(),
 Err(_) => err(StatusCode::NOT_FOUND, "audio not found for this beat"),
+}
+}
+
+// ---------- slice D1: per-turn TTS audio ----------
+
+/// GET /api/audio/tts/{hash}.wav — serve a cached per-turn synthesis.
+/// The name must be exactly a 64-hex cache key (+ ".wav"); anything
+/// else is 404, so no path can escape the cache dir.
+async fn serve_tts_audio(
+State(state): State<SharedState>,
+Path(name): Path<String>,
+) -> Response {
+let hash = name.trim_end_matches(".wav");
+let valid = hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit());
+if !valid {
+return err(StatusCode::NOT_FOUND, "unknown tts audio");
+}
+let path = tts::cache_path(&state.tts_cache_dir, hash);
+match tokio::fs::read(&path).await {
+Ok(bytes) => (
+StatusCode::OK,
+[("content-type", "audio/wav")],
+bytes,
+)
+.into_response(),
+Err(_) => err(StatusCode::NOT_FOUND, "tts audio not found"),
 }
 }
 
@@ -791,6 +878,11 @@ let port: u16 = std::env::var("PORT")
 .ok()
 .and_then(|p| p.parse().ok())
 .unwrap_or(8080);
+// Slice D1: Piper TTS sidecar URL + per-turn audio cache dir.
+let tts_url = std::env::var("TTS_SIDECAR_URL")
+.unwrap_or_else(|_| "http://127.0.0.1:8766".to_string());
+let tts_cache_dir = std::env::var("TTS_CACHE_DIR")
+.unwrap_or_else(|_| "data/tts-cache".to_string());
 
 let world = load_world(&world_path);
 let qwen_config = QwenConfig::from_env();
@@ -824,6 +916,8 @@ qwen_base = %qwen_config.base_url,
 qwen_model = %qwen_config.model,
 qwen_proxy = %qwen_config.proxy_log,
 qwen_diag_log = %qwen_config.diag_log.as_deref().unwrap_or("(file logging disabled)"),
+tts_url = %tts_url,
+tts_cache_dir = %tts_cache_dir,
 "starting server"
 );
 let qwen = match QwenClient::new(qwen_config) {
@@ -846,6 +940,18 @@ let stt_client = reqwest::Client::builder()
 eprintln!("FATAL: cannot build STT HTTP client: {}", e);
 std::process::exit(1);
 });
+// Slice D1: Piper TTS sidecar client + per-turn audio cache dir.
+if let Err(e) = tokio::fs::create_dir_all(&tts_cache_dir).await {
+eprintln!("FATAL: cannot create TTS cache dir {}: {}", tts_cache_dir, e);
+std::process::exit(1);
+}
+let tts = match TtsClient::new(tts_url.clone()) {
+Ok(c) => c,
+Err(e) => {
+eprintln!("FATAL: cannot build TTS HTTP client: {}", e);
+std::process::exit(1);
+}
+};
 let state = Arc::new(AppState {
 world,
 audio_dir,
@@ -854,6 +960,8 @@ db: pool,
 sessions: RwLock::new(HashMap::new()),
 stt_url,
 stt_client,
+tts,
+tts_cache_dir,
 });
 
 let web_index = std::path::Path::new(&web_dir).join("index.html");
@@ -866,6 +974,7 @@ let protected = Router::new()
 .route("/api/sessions/{id}", get(get_session))
 .route("/api/sessions/{id}/turns", post(post_turn))
 .route("/api/audio/{beat}", get(serve_audio))
+.route("/api/audio/tts/{name}", get(serve_tts_audio))
 .route("/api/stt", post(post_stt))
 .layer(middleware::from_fn_with_state(
 state.clone(),

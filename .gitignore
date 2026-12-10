@@ -22,5 +22,5 @@ validation/.venv-stt/
 mvp/clients/android/android/build/
 
 # Large downloadable model files (re-download, do not commit)
-validation/tts/g2pW/
+**/g2pW/
 validation/tts/voices/*.onnx

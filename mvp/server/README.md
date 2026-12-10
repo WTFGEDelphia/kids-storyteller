@@ -28,6 +28,8 @@ cargo run --release # 或./target/release/wusong-story-server
 | `WEB_DIR` | `../clients/web/` | Web 客户端静态目录；不存在时 `/` 返回 JSON 提示 |
 | `PORT` | `8080` | 监听端口 |
 | `STT_SIDECAR_URL` | `http://127.0.0.1:8765` | faster-whisper sidecar 地址（slice C）；sidecar 不在时 `POST /api/stt` 返回 503，故事流程不受影响 |
+| `TTS_SIDECAR_URL` | `http://127.0.0.1:8766` | Piper TTS sidecar 地址（slice D1，声音 xiao_ya）；sidecar 不在或合成失败时轮次仍成功，音频回落到本节静态录音 |
+| `TTS_CACHE_DIR` | `data/tts-cache` | 每轮合成音频缓存（按故事版本+节拍+文本哈希命名，gitignored）；重复轮次直接命中缓存，不再合成 |
 | `DATABASE_PATH` | `data/wusong.db` | SQLite 文件路径（gitignored，见“持久化”） |
 | `TUNNEL_PROXY` | （派生） | 显式指定 Tailscale 隧道代理；未设置时从 `HTTPS_PROXY` 把端口 3128 换成 3130 派生；都没有则直连 |
 | `RUST_LOG` | `wusong_story_server=info` | 日志级别 |

@@ -60,12 +60,14 @@ jobs:
           python-version: "3.12"
       - name: Check world.json
         run: python3 mvp/content/check_world.py
-      - name: Syntax-check validation + STT scripts
-        run: python3 -m py_compile validation/*.py validation/stt_public/*.py mvp/stt/*.py mvp/slice3-verify.py mvp/server/verify-e2e-fix.py
+      - name: Syntax-check validation + STT/TTS scripts
+        run: python3 -m py_compile validation/*.py validation/stt_public/*.py mvp/stt/*.py mvp/tts/*.py mvp/slice3-verify.py mvp/server/verify-e2e-fix.py
       - name: STT matcher unit tests (no model, no audio)
         run: |
           pip install -q opencc-python-reimplemented pypinyin
           python3 -m unittest discover -s mvp/stt -p "test_*.py"
+      - name: TTS sidecar unit tests (no model, no audio)
+        run: python3 -m unittest discover -s mvp/tts -p "test_*.py"
 
   desktop:
     name: Tauri desktop (Windows, unsigned)
