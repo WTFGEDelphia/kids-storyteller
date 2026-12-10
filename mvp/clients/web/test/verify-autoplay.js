@@ -1,0 +1,263 @@
+// 武松打虎 Web 客户端：自动播放 + 随时说话 逻辑验证（jsdom）
+// 用法：cd mvp/clients/web/test && npm install && node verify-autoplay.js
+// 模拟服务端：健康检查、建会话、轮次（按节拍推进）、音频 blob、STT。
+// 断言：(1) 播完 3 秒自动提交默认选项并推进；(2) 全程零点击走完 B01–B08；
+// (3) 点选取消倒计时；(4) 自动播暂停开关有效；(5) 按住说话取消倒计时，
+// 命中选项推进、自由说话不推进且之后恢复自动播。
+const fs = require('fs');
+const path = require('path');
+const { JSDOM } = require('jsdom');
+
+const WEB_DIR = path.join(__dirname, '..');
+const html = fs.readFileSync(path.join(WEB_DIR, 'index.html'), 'utf8');
+const appJs = fs.readFileSync(path.join(WEB_DIR, 'app.js'), 'utf8');
+
+const BEATS = ['B01', 'B02', 'B03', 'B04', 'B05', 'B06', 'B07', 'B08'];
+const CHOICES = [
+  { id: 'c1', label: '带水壶' },
+  { id: 'c2', label: '带馒头' },
+];
+
+let turnLog = []; // {choice_id, child_text}
+let sttMode = 'match'; // 'match' | 'free' | 'empty'
+let beatIdx = 0;
+
+function turnResponse(body) {
+  if (body.child_text) {
+    // 自由说话：不推进，返回本节选项 + 回话音频
+    return {
+      session_id: 'test-session',
+      beat_id: BEATS[beatIdx],
+      next_beat_id: BEATS[beatIdx],
+      text: '好问题呀，小雅姐姐来告诉你。',
+      audio_url: '/api/audio/tts/free-' + beatIdx + '.wav',
+      choices: CHOICES,
+      is_end: false,
+      fallback: false,
+      free_speech: true,
+    };
+  }
+  if (body.choice_id === 'start' || body.choice_id === 'continue') {
+    beatIdx = 0;
+  } else {
+    beatIdx = Math.min(beatIdx + 1, BEATS.length - 1);
+  }
+  const isEnd = BEATS[beatIdx] === 'B08' && body.choice_id !== 'start' && body.choice_id !== 'continue';
+  return {
+    session_id: 'test-session',
+    beat_id: BEATS[beatIdx],
+    next_beat_id: isEnd ? null : BEATS[Math.min(beatIdx + 1, 7)],
+    text: isEnd ? '故事讲完啦，武松勇敢又机灵。' : '这是第 ' + (beatIdx + 1) + ' 节的讲述。',
+    audio_url: '/api/audio/tts/beat-' + beatIdx + '.wav',
+    choices: isEnd ? [] : CHOICES,
+    is_end: isEnd,
+    fallback: false,
+    free_speech: false,
+  };
+}
+
+function mockFetch(url, options) {
+  const pathOnly = String(url).split('?')[0];
+  const method = (options && options.method) || 'GET';
+  if (pathOnly === '/api/health') {
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ status: 'ok', version: '0.2' }) });
+  }
+  if (pathOnly === '/api/sessions' && method === 'POST') {
+    beatIdx = 0;
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ session_id: 'test-session', current_beat_id: 'B01' }) });
+  }
+  if (pathOnly.startsWith('/api/sessions/') && pathOnly.endsWith('/turns') && method === 'POST') {
+    const body = JSON.parse(options.body);
+    turnLog.push({ choice_id: body.choice_id || null, child_text: body.child_text || null });
+    return Promise.resolve({ ok: true, status: 200, json: async () => turnResponse(body) });
+  }
+  if (pathOnly.startsWith('/api/audio/')) {
+    return Promise.resolve({
+      ok: true, status: 200,
+      blob: async () => new Blob(['fake-wav-bytes'], { type: 'audio/wav' }),
+    });
+  }
+  if (pathOnly === '/api/stt' && method === 'POST') {
+    const res =
+      sttMode === 'match'
+        ? { transcript: '我要拿水壶', matched_choice_id: 'c1', confidence: 0.9, fallback: false }
+        : sttMode === 'free'
+          ? { transcript: '我想吃冰淇淋', matched_choice_id: null, confidence: 0.9, fallback: false }
+          : { transcript: '', matched_choice_id: null, confidence: 0, fallback: false };
+    return Promise.resolve({ ok: true, status: 200, json: async () => res });
+  }
+  return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+}
+
+// 假 MediaRecorder：start 后给一段数据，stop 后触发 onstop。
+// 注意：数据块必须用 jsdom window 的 Blob，否则 app.js 里的 FileReader 读不了。
+function makeFakeMediaRecorder(window) {
+  return class FakeMediaRecorder {
+    constructor(stream) {
+      this.stream = stream;
+      this.state = 'inactive';
+      this.mimeType = 'audio/webm';
+      this.ondataavailable = null;
+      this.onstop = null;
+      this.onerror = null;
+    }
+    static isTypeSupported() { return true; }
+    start() {
+      this.state = 'recording';
+      if (this.ondataavailable) {
+        this.ondataavailable({ data: new window.Blob(['x'], { type: 'audio/webm' }) });
+      }
+    }
+    stop() {
+      this.state = 'inactive';
+      if (this.onstop) this.onstop();
+    }
+  };
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+let failures = 0;
+function check(name, cond, extra) {
+  if (cond) console.log('  PASS: ' + name);
+  else {
+    console.log('  FAIL: ' + name + (extra ? ' — ' + extra : ''));
+    failures += 1;
+  }
+}
+
+async function main() {
+  const dom = new JSDOM(html, {
+    url: 'http://localhost:8080/',
+    runScripts: 'dangerously',
+    pretendToBeVisual: true,
+  });
+  const { window } = dom;
+  const { document } = window;
+
+  // 桩
+  window.fetch = mockFetch;
+  window.HTMLAudioElement.prototype.play = () => Promise.resolve();
+  window.URL.createObjectURL = () => 'blob:fake-audio';
+  window.URL.revokeObjectURL = () => {};
+  window.MediaRecorder = makeFakeMediaRecorder(window);
+  window.navigator.mediaDevices = {
+    getUserMedia: async () => ({ getTracks: () => [] }),
+  };
+
+  window.localStorage.setItem('wusong_device_token', 'wusong_' + 'a'.repeat(64));
+  window.eval(appJs);
+  await sleep(100);
+
+  const audioEl = document.getElementById('audio-player');
+  const endAudio = () => audioEl.dispatchEvent(new window.Event('ended'));
+
+  console.log('== 1. 开始故事，B01 渲染');
+  document.getElementById('start-btn').click();
+  await sleep(300);
+  check('B01 进度显示', document.getElementById('progress-label').textContent.includes('1 / 8'));
+  check('B01 有 2 个选项', document.querySelectorAll('.choice-btn').length === 2);
+  check('说话面板常驻可见', !document.getElementById('call-panel').classList.contains('hidden'));
+  check('自动播开关默认开', document.getElementById('autoplay-btn').textContent.includes('开'));
+
+  console.log('== 2. 播完 3 秒自动提交默认选项（c1）推进到 B02');
+  const turnsBefore = turnLog.length;
+  endAudio();
+  await sleep(500);
+  check('倒计时提示出现', document.getElementById('autoplay-hint').textContent.includes('3 秒后继续讲'));
+  await sleep(3200);
+  check('自动提交了默认选项 c1', turnLog.length === turnsBefore + 1 && turnLog[turnLog.length - 1].choice_id === 'c1',
+    JSON.stringify(turnLog));
+  await sleep(300);
+  check('已推进到 B02', document.getElementById('progress-label').textContent.includes('2 / 8'));
+
+  console.log('== 3. 全程零点击：自动播走完 B02–B08 到结尾');
+  for (let i = 0; i < 7; i++) {
+    endAudio();
+    await sleep(3500);
+    await sleep(200);
+  }
+  check('到达结尾画面', !document.getElementById('screen-end').classList.contains('hidden'));
+  check('7 次自动推进全是默认选项', turnLog.filter((t) => t.choice_id === 'c1').length >= 7,
+    'c1 turns: ' + turnLog.filter((t) => t.choice_id === 'c1').length);
+  check('没有一轮是自由说话', turnLog.every((t) => !t.child_text));
+
+  console.log('== 4. 点选取消倒计时');
+  document.getElementById('again-btn').click();
+  await sleep(100);
+  document.getElementById('start-btn').click();
+  await sleep(300);
+  turnLog = [];
+  endAudio();
+  await sleep(500);
+  document.querySelector('.choice-btn').click(); // 点第 1 个选项（也是 c1）
+  await sleep(3500);
+  check('点选后 3.5 秒内没有自动再推一轮', turnLog.length === 1, 'turns: ' + turnLog.length);
+
+  console.log('== 5. 自动播暂停开关');
+  endAudio();
+  await sleep(500);
+  document.getElementById('autoplay-btn').click(); // 关
+  check('开关显示关', document.getElementById('autoplay-btn').textContent.includes('关'));
+  const nBefore = turnLog.length;
+  await sleep(3500);
+  check('关掉后不自动推进', turnLog.length === nBefore, 'turns: ' + turnLog.length);
+  document.getElementById('autoplay-btn').click(); // 开（录音已播完，应立即排倒计时）
+  await sleep(3500);
+  check('重新打开后自动推进恢复', turnLog.length === nBefore + 1, 'turns: ' + turnLog.length);
+  await sleep(300);
+
+  console.log('== 6. 按住说话：取消倒计时，命中选项推进');
+  endAudio();
+  await sleep(500);
+  const talkBtn = document.getElementById('call-talk-btn');
+  sttMode = 'match';
+  talkBtn.dispatchEvent(new window.PointerEvent('pointerdown', { bubbles: true }));
+  await sleep(200);
+  const mBefore = turnLog.length;
+  await sleep(3400);
+  check('录音中没有自动推进', turnLog.length === mBefore, 'turns: ' + turnLog.length);
+  talkBtn.dispatchEvent(new window.PointerEvent('pointerup', { bubbles: true }));
+  await sleep(500);
+  check('STT 命中 c1 并提交推进', turnLog.length === mBefore + 1 && turnLog[turnLog.length - 1].choice_id === 'c1',
+    JSON.stringify(turnLog.slice(-1)));
+  await sleep(300);
+
+  console.log('== 7. 自由说话：不推进，之后恢复自动播');
+  endAudio();
+  await sleep(500);
+  sttMode = 'free';
+  talkBtn.dispatchEvent(new window.PointerEvent('pointerdown', { bubbles: true }));
+  await sleep(200);
+  talkBtn.dispatchEvent(new window.PointerEvent('pointerup', { bubbles: true }));
+  await sleep(500);
+  const last = turnLog[turnLog.length - 1];
+  check('自由说话以 child_text 提交', last && last.child_text === '我想吃冰淇淋', JSON.stringify(last));
+  await sleep(300);
+  const beatAfterFree = document.getElementById('progress-label').textContent;
+  endAudio(); // 回话播完
+  await sleep(3500);
+  check('自由说话后仍在原节拍、随后自动推进', turnLog.length > 0 && turnLog[turnLog.length - 1].choice_id === 'c1',
+    'beat after free: ' + beatAfterFree + ', last turn: ' + JSON.stringify(turnLog[turnLog.length - 1]));
+
+  console.log('== 8. 没听清：不调模型');
+  sttMode = 'empty';
+  const eBefore = turnLog.length;
+  talkBtn.dispatchEvent(new window.PointerEvent('pointerdown', { bubbles: true }));
+  await sleep(200);
+  talkBtn.dispatchEvent(new window.PointerEvent('pointerup', { bubbles: true }));
+  await sleep(500);
+  check('空转录没有产生新轮次', turnLog.length === eBefore, 'turns: ' + turnLog.length);
+  check('提示没听清', document.getElementById('call-status').textContent.includes('没听清'));
+
+  console.log('');
+  if (failures === 0) console.log('ALL CHECKS PASSED');
+  else console.log('SOME CHECKS FAILED: ' + failures);
+  window.close();
+  process.exit(failures === 0 ? 0 : 1);
+}
+
+main().catch((e) => {
+  console.error('TEST CRASH:', e);
+  process.exit(2);
+});

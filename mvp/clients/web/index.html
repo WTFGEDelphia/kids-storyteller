@@ -84,17 +84,16 @@
       <span id="audio-state" class="audio-state">点“播放”听小雅姐姐讲</span>
     </div>
 
-    <div class="voice-row">
-      <button id="voice-btn" class="btn btn-voice" type="button">🎤 语音（辅助）</button>
-      <button id="call-toggle-btn" class="btn btn-call" type="button">📞 打电话</button>
-      <p id="voice-result" class="voice-result hidden"></p>
+    <div class="autoplay-row">
+      <button id="autoplay-btn" class="btn btn-autoplay" type="button">⏸ 自动继续：开</button>
+      <span id="autoplay-hint" class="autoplay-hint"></span>
     </div>
-    <p id="voice-note" class="voice-note">语音只是帮忙，点下面的按钮才是讲故事哦。</p>
 
-    <!-- 打电话模式（slice D2）：按住说话，像打电话一样和小雅姐姐聊天。
-         语音命中选项就讲下一节；没命中就当聊天回一句，不推进故事；
-         没听清就再说一遍。按钮一直都在，随时可以点。 -->
-    <div id="call-panel" class="call-panel hidden">
+    <!-- 随时说话：按住说话，像打电话一样和小雅姐姐聊天，故事里任何
+         时候都能说。语音命中选项就讲下一节；没命中就当聊天回一句，
+         不推进故事；没听清就再说一遍。按钮一直都在，随时可以点；
+         不想说话也不用点，播完等一会儿故事自己会继续讲。 -->
+    <div id="call-panel" class="call-panel">
       <button id="call-talk-btn" class="btn btn-talk" type="button">🎤 按住说话</button>
       <p id="call-status" class="call-status">按住上面那个按钮说话，松开我就听见啦。</p>
     </div>
@@ -119,7 +118,7 @@
   </main>
 
   <footer class="app-footer">
-    <p>故事来源：《水浒传》景阳冈武松打虎 · 改编版 v0.2 · 语音为辅助，按钮为主</p>
+    <p>故事来源：《水浒传》景阳冈武松打虎 · 改编版 v0.2 · 随时可以说话插话，不想说话故事也会自己继续讲</p>
   </footer>
 
 </div>

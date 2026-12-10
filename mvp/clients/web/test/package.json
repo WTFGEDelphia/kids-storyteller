@@ -1,0 +1,10 @@
+{
+  "name": "wusong-web-client-test",
+  "private": true,
+  "version": "0.1.0",
+  "description": "jsdom verification for the web client (auto-play + anytime voice). Run: npm install && node verify-autoplay.js",
+  "license": "MIT",
+  "devDependencies": {
+    "jsdom": "^31.0.1"
+  }
+}

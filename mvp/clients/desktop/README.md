@@ -24,9 +24,12 @@
    所以默认地址必须是绝对地址 `http://localhost:8080`。开始屏“家长设置：
    服务器地址”里可以改成别的地址（例如服务器在另一台电脑上），保存后
    立即重新检查连接；“恢复默认”回到 `http://localhost:8080`。
-2. **语音（辅助）**：与 Web 客户端同一占位逻辑（只高亮、不自动推进）。
-   Tauri 的 webview 一般不支持 Web Speech API，按钮会显示“此浏览器不支持语音”，
-   按钮仍是主交互。
+2. **随时说话 + 自动播放**：与 Web 客户端同一行为（自动播 + 随时插话，
+   见 `mvp/clients/web/README.md`）。桌面端用 MediaRecorder + 服务端 STT
+   实现按住说话（`src/lib/api.js` 的 `postStt` / `blobToBase64`，轮次走
+   `postTurn` 的 `child_text`），不再是 Web Speech API 占位。注意：Tauri
+   webview 里麦克风权限与 MediaRecorder 支持尚未在真机上实测，见下文
+   “未验证项”。
 
 服务端 API 契约见 `mvp/clients/web/README.md`（health / sessions / turns / audio）。
 客户端不含任何 API key；所有讲故事内容都来自服务端。
@@ -38,7 +41,7 @@
 | `package.json` / `svelte.config.js` / `vite.config.js` | SvelteKit（adapter-static，单页应用，fallback 到 `index.html`） |
 | `src/routes/+page.svelte` | 三个画面（开始 / 讲故事 / 结尾） |
 | `src/routes/+layout.svelte` | 引入全局样式 |
-| `src/lib/api.js` | API 层：健康检查、会话、轮次、音频、令牌与服务器地址存储 |
+| `src/lib/api.js` | API 层：健康检查、会话、轮次、音频、STT、令牌与服务器地址存储 |
 | `src/app.css` | 样式（由 `styles.css` 移植） |
 | `src-tauri/Cargo.toml` / `src/main.rs` | Tauri 壳（Rust），只负责开窗口、加载前端静态产物 |
 | `src-tauri/tauri.conf.json` | Tauri 配置：窗口 900×800、dev 端口 1420、打包目标 all、**无签名**；WiX 语言 `zh-CN`（产品名是中文，MSI 数据库代码页必须是 936 而非默认的 1252，否则 WiX light 报 LGHT0311，见 `mvp/SLICE-B-REPORT.md`） |
@@ -108,3 +111,13 @@ cargo check          # Tauri 壳类型检查（Linux 需先配好系统库，见
    账号，也没有 Windows 签名证书；产物为未签名的 `.msi` / `.exe`）
 
 Windows  runner 自带 WebView2，不需要额外装系统库。
+
+## 未验证项
+
+- **Tauri webview 里的麦克风**：MediaRecorder + getUserMedia 在 WebView2
+  里是否能拿到麦克风、按住说话是否真能录音，尚未在真机 Windows 上实测。
+  代码走的是与 Web 客户端同一流程（`postStt` + `child_text`），CI 只验证
+  构建产物包含这些调用，不验证真机录音。请 fei 在 Windows 上点一遍。
+- **真实浏览器里的自动播放**：自动播依赖录音播完的 `ended` 事件；若
+  浏览器拦截自动播放，客户端用 10 秒兜底延迟继续讲，但孩子听不到声音，
+  仍需点“播放”。Web 端的 jsdom 验证见 `mvp/clients/web/test/verify-autoplay.js`。
