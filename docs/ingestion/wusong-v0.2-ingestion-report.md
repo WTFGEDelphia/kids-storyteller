@@ -6,9 +6,11 @@
 - 入库方式：服务器 CLI（`wusong-story-server register-source / ingest /
 record-review / publish / unpublish / rollback / list-versions`），见
 `mvp/server/src/cli.rs` 与 `mvp/server/src/ingest.rs`
-- 状态：**已发布**（在验证用数据库副本上走完 publish → unpublish →
-rollback 全流程；生产库 `mvp/server/data/wusong.db` 尚未执行入库，
-迁移 0002 也未应用——执行前需 fei 确认，见末尾「待办」）
+- 状态：**已发布（生产库）**。2026-12-10 13:44 CST fei 确认后，在生产库
+`mvp/server/data/wusong.db` 上执行正式入库：源快照登记 → ingest
+8/8 通过 → 人工审核记录 → `publish 0.2`。生产库运行记录见末尾
+「生产库正式入库（2026-12-10）」。此前 Slice A 只在数据库副本上
+验证过全流程，生产库未动。
 
 ## 规约一：来源可追溯
 
@@ -146,12 +148,54 @@ mvp/content/check_world.py` 为 ALL CHECKS PASSED。
 10. 生产库核对：表仍为迁移 1 的 7 张，无新表；11 会话、版本行
 均未变。
 
+## 生产库正式入库（2026-12-10，fei 13:44 CST 确认后执行）
+
+执行前状态（实测，与 Slice A 记录有两处出入）：
+
+- 迁移 0002 **已应用**：`_sqlx_migrations` 含 1、2 两行，
+`story_versions.status` 等列已存在——服务器启动时自动应用迁移，
+Slice A 之后的一次服务器启动已把它带上。本次未重新应用迁移。
+- 入库表全空：`source_snapshots` 0 行、`ingestion_checks` 0 行、
+`ingestion_reviews` 0 行；版本 0.2 仍为 draft。
+- 会话 **12 个**（不是 Slice A 记录的 11 个）：多出的 1 个创建于
+2026-12-10 约 12:56 CST（Slice C 验证期间）；token 6 个、回合 48 个。
+
+备份：先复制 `mvp/server/data/wusong.db` 到
+`hidden_files/backups/wusong.db.pre-prod-ingest-20261210-1346`，
+`PRAGMA integrity_check` 为 ok，SHA-256 与生产库一致，
+备份内计数 12 会话 / 6 token / 48 回合。
+
+执行顺序（服务器停机状态下跑 CLI）：
+
+1. `register-source`（Wikisource 70 回本第 22 回，retrieved-date
+2026-12-10）→ `src-6767f9161207`，SHA-256
+`6767f9161207c0532bceba5b7b97d86e96afcae246d7651e9eeb2b58098f464a`
+与快照文件一致。
+2. `ingest --world ../content/world.json --source-snapshot
+src-6767f9161207` → **8/8 PASS**，版本 0.2 记为 draft，
+世界文件 SHA-256 `e2e4dd74…` 与生产库既有行一致。
+3. `record-review --version 0.2 --reviewer fei --decision approved
+--reviewed-at 2026-12-09`（fei 2026-12-09「可以」）→ 记录成功。
+4. `publish 0.2` → published；`list-versions` 显示 0.2 published，
+`published_at` 2026-12-10 05:45:13 UTC。
+
+入库后核对（服务器启动前）：会话 12、token 6、回合 48，全部未变；
+全部会话仍钉住 0.2；`source_snapshots` 1 行、`ingestion_checks` 8 行
+全 pass、`ingestion_reviews` 1 行；`PRAGMA integrity_check` ok。
+
+实机验证（启动服务器，`./start.sh`，:8080）：`/api/health` 200，
+`{"status":"ok","story":"wusong-fights-tiger","version":"0.2"}`；
+用既有 dev token 新建测试会话（3–4 岁）成功，钉住版本 0.2、
+当前节拍 B01；`GET /api/sessions/{id}` 续听返回正常；
+`GET /api/audio/B01.wav` 200。验证后服务器已停机。
+测试会话使会话数变为 13（+1 为本次验证建的空会话，未跑回合，
+回合数仍为 48）。
+
 ## 待办 / 未决
 
-1. **生产库入库需 fei 确认后执行**：在生产库上跑迁移 0002
-（服务器下次启动自动应用）并执行上述 6 步入库命令
-（register-source → ingest → record-review → publish）。
-本次只在副本上验证，未动生产库。
+1. **生产库入库已完成**（见上节）：迁移 0002 已应用、版本 0.2
+已在生产库发布。备份在
+`hidden_files/backups/wusong.db.pre-prod-ingest-20261210-1346`。
 2. **发布命令暂无家长密码门禁**：入库 CLI 与 token 命令不同，
 不要求家长密码——能接触数据库文件的操作者本来就能直接改库。
 若以后要把 publish/unpublish/rollback 交给非本机操作，
