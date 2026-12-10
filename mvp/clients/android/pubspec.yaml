@@ -19,6 +19,7 @@ dependencies:
   # 设备令牌安全存储（slice 3）：Android 用 EncryptedSharedPreferences，
   # iOS 用 Keychain；令牌绝不写明文文件、不进代码
   flutter_secure_storage: ^11.2.0
+  material_ui: ^1.13.0
 
 dev_dependencies:
   flutter_test:

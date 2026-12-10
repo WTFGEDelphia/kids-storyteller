@@ -76,6 +76,6 @@ jobs:
           flutter-version: "3.50.2"
           channel: stable
       - name: Build macOS (no codesign)
-        run: flutter build macos --no-codesign
+        run: flutter build macos
       - name: Build iOS (no codesign)
         run: flutter build ios --no-codesign
