@@ -95,6 +95,14 @@ jobs:
       # No TAURI_SIGNING_* variables are set, so the build stays unsigned.
       - name: Build Tauri app (Windows, unsigned)
         run: npm run tauri build
+      # Upload the installer so it can be downloaded and installed
+      # on a Windows machine for a manual click-through test.
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: wusong-story-desktop-windows
+          path: src-tauri/target/release/bundle/
+          if-no-files-found: error
 
   macos-verify:
     name: macOS / iOS unsigned build verification
