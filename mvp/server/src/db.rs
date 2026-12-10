@@ -214,6 +214,301 @@ pub async fn record_story_version(
     Ok(())
 }
 
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct StoryVersionRow {
+    pub version: String,
+    pub source: String,
+    pub source_hash: String,
+    pub status: String,
+    pub source_bible_version: Option<String>,
+    pub source_snapshot_id: Option<String>,
+    pub check_report: Option<String>,
+    pub published_at: Option<i64>,
+    pub unpublished_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SourceSnapshotRow {
+    pub id: String,
+    pub story_id: String,
+    pub chapter_ref: String,
+    pub source_url: String,
+    pub file_path: String,
+    pub sha256: String,
+    pub retrieved_date: String,
+    pub kind: String,
+    pub note: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct CheckRow {
+    pub id: i64,
+    pub version: String,
+    pub check_name: String,
+    pub status: String,
+    pub detail: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ReviewRow {
+    pub id: i64,
+    pub version: String,
+    pub reviewer: String,
+    pub decision: String,
+    pub note: String,
+    pub reviewed_at: String,
+    pub created_at: i64,
+}
+
+/// Ingest (or re-ingest) a world-file version as a draft, with its
+/// provenance: SOURCE_BIBLE version, source snapshot id, and the
+/// automated check report (JSON). Re-ingesting an existing version
+/// keeps its lifecycle status (a published version stays published —
+/// its bytes are identified by source_hash and never rewritten).
+pub async fn upsert_ingested_version(
+    pool: &DbPool,
+    version: &str,
+    source: &str,
+    source_hash: &str,
+    source_bible_version: &str,
+    source_snapshot_id: &str,
+    check_report_json: &str,
+) -> Result<(), sqlx::Error> {
+    let now = now_secs();
+    sqlx::query(
+        "INSERT INTO story_versions (version, source, source_hash, source_bible_version, \
+         source_snapshot_id, check_report, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(version) DO UPDATE SET source = excluded.source, \
+         source_hash = excluded.source_hash, \
+         source_bible_version = excluded.source_bible_version, \
+         source_snapshot_id = excluded.source_snapshot_id, \
+         check_report = excluded.check_report, updated_at = excluded.updated_at",
+    )
+    .bind(version)
+    .bind(source)
+    .bind(source_hash)
+    .bind(source_bible_version)
+    .bind(source_snapshot_id)
+    .bind(check_report_json)
+    .bind(now)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_story_version(
+    pool: &DbPool,
+    version: &str,
+) -> Result<Option<StoryVersionRow>, sqlx::Error> {
+    sqlx::query_as::<_, StoryVersionRow>("SELECT * FROM story_versions WHERE version = ?")
+        .bind(version)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn list_story_versions(pool: &DbPool) -> Result<Vec<StoryVersionRow>, sqlx::Error> {
+    sqlx::query_as::<_, StoryVersionRow>(
+        "SELECT * FROM story_versions ORDER BY created_at ASC, version ASC",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+/// The currently published version, if any. Single-story MVP: at most
+/// one row has status 'published' (publish/rollback enforce this).
+pub async fn current_published(pool: &DbPool) -> Result<Option<StoryVersionRow>, sqlx::Error> {
+    sqlx::query_as::<_, StoryVersionRow>(
+        "SELECT * FROM story_versions WHERE status = 'published' LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+}
+
+/// Publish a version: unpublish whatever is currently published, then
+/// mark this version published. Caller must have checked publishability
+/// (checks pass + approved human review).
+pub async fn publish_version(pool: &DbPool, version: &str) -> Result<(), sqlx::Error> {
+    let now = now_secs();
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE story_versions SET status = 'unpublished', unpublished_at = ? \
+         WHERE status = 'published' AND version != ?",
+    )
+    .bind(now)
+    .bind(version)
+    .execute(&mut *tx)
+    .await?;
+    let res = sqlx::query(
+        "UPDATE story_versions SET status = 'published', published_at = ?, \
+         unpublished_at = NULL, updated_at = ? WHERE version = ?",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(version)
+    .execute(&mut *tx)
+    .await?;
+    if res.rows_affected() == 0 {
+        tx.rollback().await?;
+        return Err(sqlx::Error::RowNotFound);
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Unpublish a published version. No-op (0 rows) if it is not published.
+pub async fn unpublish_version(pool: &DbPool, version: &str) -> Result<u64, sqlx::Error> {
+    let now = now_secs();
+    let res = sqlx::query(
+        "UPDATE story_versions SET status = 'unpublished', unpublished_at = ?, \
+         updated_at = ? WHERE version = ? AND status = 'published'",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(version)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+// ---------- source snapshots ----------
+
+pub async fn register_source_snapshot(
+    pool: &DbPool,
+    id: &str,
+    story_id: &str,
+    chapter_ref: &str,
+    source_url: &str,
+    file_path: &str,
+    sha256: &str,
+    retrieved_date: &str,
+    kind: &str,
+    note: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO source_snapshots (id, story_id, chapter_ref, source_url, file_path, \
+         sha256, retrieved_date, kind, note, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(id) DO UPDATE SET story_id = excluded.story_id, \
+         chapter_ref = excluded.chapter_ref, source_url = excluded.source_url, \
+         file_path = excluded.file_path, sha256 = excluded.sha256, \
+         retrieved_date = excluded.retrieved_date, kind = excluded.kind, \
+         note = excluded.note",
+    )
+    .bind(id)
+    .bind(story_id)
+    .bind(chapter_ref)
+    .bind(source_url)
+    .bind(file_path)
+    .bind(sha256)
+    .bind(retrieved_date)
+    .bind(kind)
+    .bind(note)
+    .bind(now_secs())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_source_snapshot(
+    pool: &DbPool,
+    id: &str,
+) -> Result<Option<SourceSnapshotRow>, sqlx::Error> {
+    sqlx::query_as::<_, SourceSnapshotRow>("SELECT * FROM source_snapshots WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn list_source_snapshots(pool: &DbPool) -> Result<Vec<SourceSnapshotRow>, sqlx::Error> {
+    sqlx::query_as::<_, SourceSnapshotRow>(
+        "SELECT * FROM source_snapshots ORDER BY created_at ASC",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+// ---------- ingestion checks / reviews ----------
+
+/// Replace the whole check report for a version with one fresh run.
+pub async fn replace_checks(
+    pool: &DbPool,
+    version: &str,
+    checks: &[(String, String, String)],
+) -> Result<(), sqlx::Error> {
+    let now = now_secs();
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM ingestion_checks WHERE version = ?")
+        .bind(version)
+        .execute(&mut *tx)
+        .await?;
+    for (name, status, detail) in checks {
+        sqlx::query(
+            "INSERT INTO ingestion_checks (version, check_name, status, detail, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(version)
+        .bind(name)
+        .bind(status)
+        .bind(detail)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn latest_checks(pool: &DbPool, version: &str) -> Result<Vec<CheckRow>, sqlx::Error> {
+    sqlx::query_as::<_, CheckRow>(
+        "SELECT * FROM ingestion_checks WHERE version = ? ORDER BY check_name ASC",
+    )
+    .bind(version)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn record_review(
+    pool: &DbPool,
+    version: &str,
+    reviewer: &str,
+    decision: &str,
+    note: &str,
+    reviewed_at: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO ingestion_reviews (version, reviewer, decision, note, reviewed_at, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(version)
+    .bind(reviewer)
+    .bind(decision)
+    .bind(note)
+    .bind(reviewed_at)
+    .bind(now_secs())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn latest_review(
+    pool: &DbPool,
+    version: &str,
+) -> Result<Option<ReviewRow>, sqlx::Error> {
+    sqlx::query_as::<_, ReviewRow>(
+        "SELECT * FROM ingestion_reviews WHERE version = ? \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(version)
+    .fetch_optional(pool)
+    .await
+}
+
 // ---------- device tokens ----------
 
 pub async fn insert_token(

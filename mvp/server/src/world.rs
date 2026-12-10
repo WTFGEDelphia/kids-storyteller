@@ -9,6 +9,8 @@ pub struct World {
     pub story_id: String,
     pub version: String,
     #[serde(default)]
+    pub source_bible_version: String,
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub facts: Vec<String>,

@@ -28,6 +28,7 @@
 mod auth;
 mod cli;
 mod db;
+mod ingest;
 mod qwen;
 mod rules;
 mod world;
