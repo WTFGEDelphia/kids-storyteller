@@ -224,6 +224,40 @@ body {
 }
 .voice-note { color: var(--muted); font-size: 0.95rem; margin: 8px 0 0; text-align: center; }
 
+/* ---------- 打电话模式（slice D2） ---------- */
+.btn-call {
+  background: #2f855a;
+  color: #fff;
+  box-shadow: 0 4px 0 #276749;
+  min-height: 60px;
+  font-size: 1.15rem;
+  margin-left: 10px;
+}
+.call-panel { margin-top: 14px; text-align: center; }
+.btn-talk {
+  background: #c53030;
+  color: #fff;
+  box-shadow: 0 4px 0 #9b2c2c;
+  min-height: 84px;
+  font-size: 1.4rem;
+  padding: 18px 34px;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.btn-talk.talking {
+  background: #9b2c2c;
+  box-shadow: 0 2px 0 #742a2a;
+}
+.call-status {
+  background: #f0fff4;
+  border: 2px solid #2f855a;
+  border-radius: 12px;
+  padding: 12px 16px;
+  font-size: 1.1rem;
+  margin: 12px 0 0;
+}
+
 .choices {
   display: flex;
   flex-direction: column;

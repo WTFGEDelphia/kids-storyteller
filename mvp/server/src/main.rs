@@ -46,7 +46,9 @@ Json, Router,
 };
 use clap::Parser;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use qwen::{system_prompt_for_beat, QwenClient, QwenConfig};
+use qwen::{
+system_prompt_for_beat, system_prompt_for_free_speech, QwenClient, QwenConfig,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc, time::Instant};
 use tokio::sync::RwLock;
@@ -130,6 +132,11 @@ struct TurnReq {
 choice_id: Option<String>,
 #[serde(default)]
 choice_text: Option<String>,
+/// Slice D2 (call mode): the child's free speech, transcribed by STT.
+/// When non-empty, the server replies in-beat WITHOUT advancing the beat;
+/// the beat advances only when the child picks a choice.
+#[serde(default)]
+child_text: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -155,6 +162,10 @@ fallback: bool,
 intercepted: bool,
 #[serde(skip_serializing_if = "is_false")]
 scripted: bool,
+/// Slice D2: true when this turn is a free-speech reply that did NOT
+/// advance the beat (call mode); the client keeps the same choices.
+#[serde(skip_serializing_if = "is_false")]
+free_speech: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -389,10 +400,22 @@ let version = session.version.clone();
 let Some(beat) = state.world.beat(&beat_id).cloned() else {
 return err(StatusCode::INTERNAL_SERVER_ERROR, "world file has no such beat");
 };
-// Record the choice (it never changes the main line, per SOURCE_BIBLE §7).
+// Slice D2: free speech (call mode) — the child said something that is
+// not one of the beat's choices. The reply stays in this beat; only a
+// choice advances the story. B08 is always the scripted closing.
+let child_text = req.child_text.clone().unwrap_or_default();
+let free_speech =
+!child_text.trim().is_empty() && !beat.scripted_closing && beat.id != "B08";
+// Record what the child said/did (it never changes the main line,
+// per SOURCE_BIBLE §7).
+let said = if free_speech {
+Some(child_text.clone())
+} else {
+req.choice_text.clone()
+};
 session
 .history
-.push((beat_id.clone(), req.choice_id.clone(), req.choice_text.clone()));
+.push((beat_id.clone(), req.choice_id.clone(), said));
 let choice_label = req
 .choice_text
 .clone()
@@ -421,10 +444,21 @@ scripted = true;
 text = state.world.scripted_closing().to_string();
 info!(session_id = %session_id, beat_id = %beat_id, "B08 scripted closing, no model call");
 } else {
-let system = system_prompt_for_beat(&state.world, &beat, &age_band, choice_label.as_deref());
+let (system, user) = if free_speech {
+// Slice D2: answer the child's own words inside this beat; the
+// reply must not advance the story (see system_prompt_for_free_speech).
+(
+system_prompt_for_free_speech(&state.world, &beat, &age_band, &child_text),
+format!("孩子（{}岁档）说：{}", age_band, child_text),
+)
+} else {
+let system =
+system_prompt_for_beat(&state.world, &beat, &age_band, choice_label.as_deref());
 let user = match &choice_label {
 Some(t) => format!("孩子（{}岁档）说：{}", age_band, t),
 None => format!("孩子（{}岁档）想继续听故事。", age_band),
+};
+(system, user)
 };
 // Exactly ONE Qwen call per turn; a second call only if the first
 // attempt exceeds 3 sentences (retry-once rule).
@@ -493,9 +527,23 @@ text = fixed;
 }
 
 // Advance along the fixed main line B01..B08; choices do not branch.
-let next_beat_id = beat.next_beat_id.clone();
-let is_end = next_beat_id.is_none();
-let choices: Vec<ChoiceOut> = if is_end {
+// Slice D2: a free-speech reply does NOT advance — same beat, same
+// choices, so the child can still pick one to move on.
+let (next_beat_id, is_end) = if free_speech {
+(Some(beat_id.clone()), false)
+} else {
+let nb = beat.next_beat_id.clone();
+let end = nb.is_none();
+(nb, end)
+};
+let choices: Vec<ChoiceOut> = if free_speech {
+// Same beat's choices again (the reply steers back to them).
+beat.choices
+.for_age_band(&age_band)
+.iter()
+.map(|c| ChoiceOut { id: c.id.clone(), label: c.text.clone() })
+.collect()
+} else if is_end {
 // B08: no next beat — offer the beat's own closing choices
 // (再讲一遍 / 明天再讲) so the client can offer a replay.
 beat.choices
@@ -524,13 +572,17 @@ let wall_ms = started.elapsed().as_millis() as i64;
 // If the DB commit fails, the session is NOT advanced.
 let mut sessions = state.sessions.write().await;
 if let Some(session) = sessions.get_mut(&session_id) {
-let choices_json = match (&req.choice_id, &choice_label) {
+let choices_json = if free_speech {
+serde_json::json!({ "child_text": child_text }).to_string()
+} else {
+match (&req.choice_id, &choice_label) {
 (None, None) => "{}".to_string(),
 (cid, ctext) => serde_json::json!({
 "choice_id": cid,
 "choice_text": ctext,
 })
 .to_string(),
+}
 };
 match db::commit_turn(
 &state.db,
@@ -561,10 +613,15 @@ warn!(session_id = %session_id, beat_id = %beat_id, "failed to persist turn: {}"
 return err(StatusCode::INTERNAL_SERVER_ERROR, "failed to persist turn");
 }
 }
-session.chat_history.push(("user".to_string(), match &choice_label {
+let history_user = if free_speech {
+format!("孩子说：{}", child_text)
+} else {
+match &choice_label {
 Some(t) => format!("孩子说：{}", t),
 None => "孩子想继续听故事。".to_string(),
-}));
+}
+};
+session.chat_history.push(("user".to_string(), history_user));
 session.chat_history.push(("assistant".to_string(), text.clone()));
 if session.chat_history.len() > 6 {
 let excess = session.chat_history.len() - 6;
@@ -628,6 +685,7 @@ info!(
 session_id = %session_id, beat_id = %beat_id,
 next_beat_id =?next_beat_id, wall_ms = wall_ms,
 tts_ms = tts_ms, tts_audio = tts_audio,
+free_speech = free_speech,
 fallback = fallback, intercepted = intercepted, scripted = scripted,
 sentences = rules::sentence_count(&text),
 "turn done"
@@ -644,6 +702,7 @@ is_end,
 fallback,
 intercepted,
 scripted,
+free_speech,
 })
 .into_response()
 }

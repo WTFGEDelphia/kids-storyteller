@@ -61,7 +61,7 @@ jobs:
       - name: Check world.json
         run: python3 mvp/content/check_world.py
       - name: Syntax-check validation + STT/TTS scripts
-        run: python3 -m py_compile validation/*.py validation/stt_public/*.py mvp/stt/*.py mvp/tts/*.py mvp/slice3-verify.py mvp/server/verify-e2e-fix.py
+        run: python3 -m py_compile validation/*.py validation/stt_public/*.py mvp/stt/*.py mvp/tts/*.py mvp/slice3-verify.py mvp/server/verify-e2e-fix.py mvp/server/verify-d1.py mvp/server/verify-d2.py
       - name: STT matcher unit tests (no model, no audio)
         run: |
           pip install -q opencc-python-reimplemented pypinyin

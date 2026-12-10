@@ -77,6 +77,12 @@ const els = {
   audioState: $("audio-state"),
   voiceBtn: $("voice-btn"),
   voiceResult: $("voice-result"),
+  voiceNote: $("voice-note"),
+  // 打电话模式（slice D2）
+  callToggleBtn: $("call-toggle-btn"),
+  callPanel: $("call-panel"),
+  callTalkBtn: $("call-talk-btn"),
+  callStatus: $("call-status"),
   choices: $("choices"),
   turnHint: $("turn-hint"),
   endText: $("end-text"),
@@ -296,17 +302,21 @@ async function resumeStory() {
   }
 }
 
-async function postTurn(choiceId, choiceText) {
+async function postTurn(choiceId, choiceText, childText) {
   if (!sessionId) return;
   els.choices.innerHTML = "";
   els.turnHint.classList.remove("hidden");
   els.voiceResult.classList.add("hidden");
   setVoiceButtonDefault();
+  const body = { choice_id: choiceId, choice_text: choiceText };
+  // Slice D2：自由说话（打电话模式）——child_text 让服务端在
+  // 本节内回一句，不推进故事；不传时就是普通的选项轮次。
+  if (childText) body.child_text = childText;
   try {
     const data = await apiFetch("/api/sessions/" + encodeURIComponent(sessionId) + "/turns", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ choice_id: choiceId, choice_text: choiceText }),
+      body: JSON.stringify(body),
     });
     renderTurn(data);
   } catch (e) {
@@ -333,8 +343,16 @@ function renderTurn(data) {
   els.offlineTag.classList.toggle("hidden", !data.fallback);
 
   if (data.is_end) {
+    setCallMode(false);
     renderEnd(data);
     return;
+  }
+  // 打电话模式：这轮的回话放完了（setupAudio 会自动播放），轮到孩子说。
+  if (callMode) {
+    showCallStatus(data.free_speech
+      ? "小雅姐姐说完啦，到你说，按住说话。"
+      : "讲到下一节啦，到你说，按住说话。");
+    setTalkEnabled(true);
   }
 
   // 进度：第 X / 8 节 + 节拍标题
@@ -609,6 +627,201 @@ els.voiceBtn.addEventListener("click", async () => {
   voiceStopTimer = setTimeout(stopVoiceRecording, 5000);
 });
 
+// ============ 打电话模式（slice D2） ============
+// 按钮模式是默认；点“打电话”进入通话模式：按住大按钮说话，松开就发。
+// 语音命中某个选项 → 当作选了它，讲下一节；
+// 没命中选项但听到了话 → 当作自由说话，服务端在本节内回一句，不推进故事；
+// 没听清 / 听写为空 → 不调模型，只提示“没听清，再说一遍”，留在通话里。
+// 按钮一直可见，随时可以点；退出通话回到按钮模式。录音只在本次请求里
+// 传输，转录后即删，不存本地、不留服务端。
+let callMode = false;
+let callRecorder = null;
+let callChunks = [];
+let callStream = null;
+let callRecording = false;
+let callStopTimer = null;
+let callDiscard = false;
+
+function setCallMode(on) {
+  callMode = !!on;
+  if (callRecording) {
+    // 退出通话时正在录音：丢掉这段，不发给服务端。
+    callDiscard = true;
+    stopCallRecording();
+  }
+  els.callPanel.classList.toggle("hidden", !callMode);
+  els.callToggleBtn.textContent = callMode ? "✋ 退出通话" : "📞 打电话";
+  // 通话模式里藏起辅助语音按钮，避免两个麦克风让人糊涂；按钮模式反之。
+  els.voiceBtn.classList.toggle("hidden", callMode);
+  els.voiceNote.classList.toggle("hidden", callMode);
+  if (callMode) {
+    setTalkEnabled(true);
+    showCallStatus("按住上面那个按钮说话，松开我就听见啦。");
+  }
+}
+
+function showCallStatus(text) {
+  els.callStatus.textContent = text;
+}
+
+function setTalkEnabled(enabled) {
+  els.callTalkBtn.disabled = !enabled;
+  if (!enabled) els.callTalkBtn.classList.remove("talking");
+}
+
+function setTalkButtonRecording(recording) {
+  els.callTalkBtn.classList.toggle("talking", recording);
+  els.callTalkBtn.textContent = recording ? "🎤 正在听……松开说话" : "🎤 按住说话";
+}
+
+function stopCallRecording() {
+  if (callStopTimer) { clearTimeout(callStopTimer); callStopTimer = null; }
+  if (callRecorder && callRecorder.state !== "inactive") {
+    try { callRecorder.stop(); } catch (e) { /* already stopped */ }
+  }
+}
+
+function audioFormatOf(blob) {
+  const mime = blob.type || "audio/webm";
+  return mime.includes("mp4") || mime.includes("m4a") ? "m4a"
+    : mime.includes("ogg") ? "ogg"
+    : mime.includes("mp3") ? "mp3" : "webm";
+}
+
+async function sendCallVoice(blob) {
+  if (!sessionId || !currentBeatId) {
+    showCallStatus("请先开始讲故事，再打电话。");
+    return;
+  }
+  setTalkEnabled(false);
+  showCallStatus("正在听写，请稍等……");
+  try {
+    const audioBase64 = await blobToBase64(blob);
+    const data = await apiFetch("/api/stt", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        session_id: sessionId,
+        beat_id: currentBeatId,
+        audio_base64: audioBase64,
+        format: audioFormatOf(blob),
+      }),
+    });
+    const transcript = (data.transcript || "").trim();
+    if (data.matched_choice_id && !data.fallback) {
+      // 命中选项：当作选了它，讲下一节（和点按钮一样推进故事）。
+      const choice = currentChoices.find((c) => c.id === data.matched_choice_id);
+      showCallStatus("你说的是：“" + transcript + "”，正在讲下一节……");
+      await postTurn(data.matched_choice_id, choice ? choice.label : transcript);
+    } else if (transcript) {
+      // 没命中选项：自由说话——服务端在本节内回一句，不推进故事。
+      showCallStatus("你说的是：“" + transcript + "”，小雅姐姐想一想……");
+      await postTurn(null, null, transcript);
+    } else {
+      // 没听清：不调模型，不推进，只提示再说一遍。
+      showCallStatus("没听清，再说一遍。");
+      setTalkEnabled(true);
+    }
+  } catch (e) {
+    if (e && e.status === 401) {
+      els.tokenStatus.textContent = "令牌无效或已过期/吊销，请家长重新粘贴有效的设备令牌。";
+      refreshTokenUi();
+      showCallStatus("令牌无效，请家长重新输入令牌。");
+    } else {
+      showCallStatus("语音服务暂时不可用，请点下面的按钮选一个吧。");
+    }
+    setTalkEnabled(true);
+  }
+}
+
+async function startCallRecording() {
+  if (!navigator.mediaDevices || !window.MediaRecorder) {
+    showCallStatus("此浏览器不支持语音，请点下面的按钮选一个吧。");
+    return;
+  }
+  if (callRecording) return;
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    showCallStatus("打不开麦克风（可能没给权限），请点下面的按钮选一个吧。");
+    return;
+  }
+  callStream = stream;
+  callChunks = [];
+  let recorder;
+  try {
+    const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+      ? "audio/webm;codecs=opus" : "";
+    recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+  } catch (e) {
+    stream.getTracks().forEach((t) => t.stop());
+    showCallStatus("录音启动失败，请点下面的按钮选一个吧。");
+    return;
+  }
+  callRecorder = recorder;
+  recorder.ondataavailable = (event) => {
+    if (event.data && event.data.size) callChunks.push(event.data);
+  };
+  recorder.onstop = () => {
+    callRecording = false;
+    callRecorder = null;
+    setTalkButtonRecording(false);
+    stream.getTracks().forEach((t) => t.stop());
+    if (callDiscard) {
+      callDiscard = false;
+      callChunks = [];
+      return;
+    }
+    const blob = new Blob(callChunks, { type: recorder.mimeType || "audio/webm" });
+    callChunks = [];
+    if (blob.size) sendCallVoice(blob);
+    else {
+      showCallStatus("没录到声音，再按住说一遍。");
+      setTalkEnabled(true);
+    }
+  };
+  recorder.onerror = () => {
+    callRecording = false;
+    callRecorder = null;
+    setTalkButtonRecording(false);
+    stream.getTracks().forEach((t) => t.stop());
+    showCallStatus("语音没听清，再说一遍。");
+    setTalkEnabled(true);
+  };
+  try {
+    recorder.start();
+  } catch (e) {
+    stream.getTracks().forEach((t) => t.stop());
+    showCallStatus("录音启动失败，请点下面的按钮选一个吧。");
+    return;
+  }
+  callRecording = true;
+  setTalkButtonRecording(true);
+  showCallStatus("正在听……松开就发过去。（最多 10 秒）");
+  callStopTimer = setTimeout(stopCallRecording, 10000);
+}
+
+els.callToggleBtn.addEventListener("click", () => {
+  if (!navigator.mediaDevices || !window.MediaRecorder) {
+    setCallMode(true);
+    showCallStatus("此浏览器不支持语音，请点下面的按钮选一个吧。");
+    return;
+  }
+  setCallMode(!callMode);
+});
+els.callTalkBtn.addEventListener("pointerdown", (event) => {
+  event.preventDefault();
+  if (!callMode || callRecording) return;
+  startCallRecording();
+});
+els.callTalkBtn.addEventListener("pointerup", (event) => {
+  event.preventDefault();
+  stopCallRecording();
+});
+els.callTalkBtn.addEventListener("pointerleave", () => stopCallRecording());
+els.callTalkBtn.addEventListener("pointercancel", () => stopCallRecording());
+
 // ============ 年龄选择 / 开始 / 再讲一遍 ============
 document.querySelectorAll(".age-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -628,6 +841,7 @@ els.retryBtn.addEventListener("click", async () => {
   if (ok) showServerError(false);
 });
 els.againBtn.addEventListener("click", () => {
+  setCallMode(false);
   sessionId = null;
   storeSessionId("");
   currentBeatId = null;

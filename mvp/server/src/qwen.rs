@@ -390,6 +390,70 @@ pub fn system_prompt_for_beat(
     )
 }
 
+/// System prompt for a free-speech reply in call mode (slice D2).
+/// The child said something that is NOT one of the beat's choices:
+/// answer it inside the current beat, in 2-3 short sentences, without
+/// advancing the story and without revealing later beats. Same safety
+/// rules as a normal turn (banned terms, alcohol explanation, no
+/// spoiler before B06, characters/places only from the world file).
+/// The reply ends by steering the child back to the beat's choices.
+pub fn system_prompt_for_free_speech(
+    world: &crate::world::World,
+    beat: &crate::world::Beat,
+    age_band: &str,
+    child_text: &str,
+) -> String {
+    let facts = world.facts.join("；");
+    let before_b06 = matches!(beat.id.as_str(), "B01" | "B02" | "B03" | "B04" | "B05");
+    let must_not = if before_b06 && !world.must_not_reveal.is_empty() {
+        format!("绝不提前讲：{}。", world.must_not_reveal.join("；"))
+    } else {
+        String::new()
+    };
+    let age_guidance = match age_band {
+        "5-6" => "孩子5-6岁：可以用简单成语与因果句（因为……所以……），新词一轮最多2个并当场解释。",
+        _ => "孩子3-4岁：单句尽量短，约不超过10个字；新词一轮最多1个并当场解释。",
+    };
+    let choices = beat
+        .choices
+        .for_age_band(age_band)
+        .iter()
+        .map(|c| c.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" / ");
+    format!(
+        "你是给3-6岁孩子讲《水浒传》武松打虎的讲故事人，用中文讲。\n\
+        现在孩子在打电话模式里跟你说话，他说的不是故事里的选项，你要像打电话聊天一样回答他，\n\
+        但只能聊当前这一节里的事，绝不能把故事往后讲，也绝不能提前讲后面的节拍。\n\
+        规则（必须遵守）：\n\
+        1. 只回答2-3句短句，单句尽量短；最后用一句话把孩子带回故事，比如问他“你想选哪一个呀？”\n\
+        2. 只聊当前节拍的内容。{must_not}\n\
+        3. 绝不使用这些词：打死、血、杀、咬死、吓死人；绝不写老虎吃人、武松受伤流血。\n\
+        4. 讲到酒时必须说：酒是大人才喝的，小朋友不能喝酒，喝了会头晕、会生病。绝不说酒好喝，绝不劝孩子喝酒。\n\
+        5. 老虎是吃肉的大动物，很危险；遇到它要先躲开、再自保、再大声喊大人。武松用哨棒把老虎打趴下，老虎爬起来逃进深山，不写打死。\n\
+        6. 人物只有武松、武大郎、店家、大老虎、猎户和乡亲；地点只有阳谷县、山下小酒店、景阳冈；武松只带一根哨棒。\n\
+        7. 用口语、叠词和象声词（慢慢地、悄悄地、咚咚咚、嗷呜——），不要文言，不要说教超过两句。\n\
+        8. 如果孩子说的话和故事没关系（比如问天气、要吃东西），先简单接一句，再带回故事，绝不跟着聊跑题。\n\
+        事实库：{facts}\n\
+        安全线：{safety}\n\
+        当前节拍 {beat_id}（{title}）：{narration}\n\
+        互动点：{interaction}\n\
+        孩子接下来可以选：{choices}\n\
+        {age_guidance}\n\
+        孩子刚才说：{child_text}",
+        must_not = must_not,
+        facts = facts,
+        safety = world.safety_line,
+        beat_id = beat.id,
+        title = beat.title,
+        narration = beat.narration_text,
+        interaction = beat.interaction,
+        choices = choices,
+        age_guidance = age_guidance,
+        child_text = child_text,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,6 +508,29 @@ mod tests {
         assert!(
             !prompt.contains("本节必讲事实"),
             "only B02 carries the mandatory-facts block"
+        );
+    }
+
+    #[test]
+    fn free_speech_prompt_stays_in_beat_and_steers_back() {
+        let world = test_world();
+        let beat = world.beat("B01").unwrap();
+        let prompt = system_prompt_for_free_speech(&world, beat, "3-4", "老虎大不大？");
+        assert!(
+            prompt.contains("老虎大不大？"),
+            "prompt must carry the child's words"
+        );
+        assert!(
+            prompt.contains("绝不能把故事往后讲"),
+            "prompt must forbid advancing the story"
+        );
+        assert!(
+            prompt.contains("绝不提前讲"),
+            "B01 prompt must keep the spoiler guard"
+        );
+        assert!(
+            prompt.contains("你想选哪一个呀？"),
+            "prompt must steer the child back to the choices"
         );
     }
 

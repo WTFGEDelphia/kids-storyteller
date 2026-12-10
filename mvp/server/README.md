@@ -114,8 +114,9 @@ cd mvp/server
 - `GET /api/health`（公开）→ `{"status":"ok","story":"wusong-fights-tiger","version":"0.2","model":"qwen4-35b-a3b"}`
 - `POST /api/sessions`（Bearer）`{"age_band":"3-4"|"5-6"}` → `{"session_id","story_id","version","current_beat_id":"B01","age_band"}`；`age_band` 非法返回 400。会话写入 SQLite，锁定故事版本 0.2。
 - `GET /api/sessions/{id}`（Bearer，slice 3 新增）→ `{"session_id","story_id","version","age_band","current_beat_id","finished","row_version","turns","created_at","updated_at"}`；未知会话 404。用于客户端续讲前确认进度。
-- `POST /api/sessions/{id}/turns`（Bearer）`{"choice_id"?,"choice_text"?}` → 讲述**当前**节拍，然后沿 B01→B08 主线前进一格：
+- `POST /api/sessions/{id}/turns`（Bearer）`{"choice_id"?,"choice_text"?,"child_text"?}` → 讲述**当前**节拍，然后沿 B01→B08 主线前进一格：
 `{"session_id","beat_id","next_beat_id","text","audio_url":"/api/audio/B0X.wav","choices":[{"id","label"}],"is_end","fallback","intercepted"?,"scripted"?}`
+- 打电话模式（slice D2 新增）：`turns` 请求可传 `child_text`（孩子自由说话的转录文本）。此时服务端在**本节内**回一句（同样遵守 ≤3 句、禁词、喝酒解释、不剧透等规则），**不推进**故事：返回 `free_speech:true`，`beat_id == next_beat_id`，`choices` 仍是本节选项；B08 仍走固定结尾（`child_text` 被忽略）。空 `child_text` 当作普通轮次处理。`turns` 表的 `choices` JSON 记为 `{"child_text":"…"}`。
 - `choices` 是**下一节拍**的选择（3–4 岁 2 个，5–6 岁 3 个）；B08 没有下一节拍，返回本节拍的收尾选择（再讲一遍 / 明天再讲），`is_end` 只在 B08 为 true。
 - 选择只记录，不改变主线（SOURCE_BIBLE §7：分支回主线）。
 - B01–B07 每轮**恰好一次** Qwen 调用（超 3 句时才有第二次重试调用）；B08 **不调用模型**，返回世界文件的固定脚本收尾。
