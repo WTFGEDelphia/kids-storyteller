@@ -30,6 +30,7 @@
 mod auth;
 mod cli;
 mod db;
+mod free_talk;
 mod ingest;
 mod qwen;
 mod rules;
@@ -46,8 +47,10 @@ Json, Router,
 };
 use clap::Parser;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use free_talk::{FreeState, Progress};
 use qwen::{
-system_prompt_for_beat, system_prompt_for_free_speech, QwenClient, QwenConfig,
+    system_prompt_for_beat, system_prompt_for_free, system_prompt_for_free_speech,
+    QwenClient, QwenConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc, time::Instant};
@@ -66,6 +69,11 @@ story_id: String,
 version: String,
 current_beat_id: String,
 age_band: String,
+/// Free-conversation entry (2026-12-11): "guided" (fixed B01-B08 main
+/// line, default) or "free" (free talk inside the story framework).
+mode: String,
+/// Free-mode progress (persisted as JSON in sessions.free_state).
+free_state: FreeState,
 finished: bool,
 /// Mirrors the DB row_version (optimistic concurrency, slice 3).
 row_version: i64,
@@ -101,6 +109,9 @@ type SharedState = Arc<AppState>;
 #[derive(Debug, Deserialize)]
 struct CreateSessionReq {
 age_band: String,
+/// Free-conversation entry: "guided" (default) | "free".
+#[serde(default)]
+mode: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -110,6 +121,7 @@ story_id: String,
 version: String,
 current_beat_id: String,
 age_band: String,
+mode: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -118,7 +130,9 @@ session_id: String,
 story_id: String,
 version: String,
 age_band: String,
+mode: String,
 current_beat_id: String,
+covered_beats: Vec<String>,
 finished: bool,
 row_version: i64,
 turns: i64,
@@ -166,6 +180,11 @@ scripted: bool,
 /// advance the beat (call mode); the client keeps the same choices.
 #[serde(skip_serializing_if = "is_false")]
 free_speech: bool,
+/// Free-conversation entry: the session mode ("guided" | "free").
+mode: String,
+/// Beats covered so far, in story order. Guided: B01..=narrated beat.
+/// Free: the tracker's covered list.
+covered_beats: Vec<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -259,6 +278,8 @@ story_id: story_id.to_string(),
 version: row.story_version,
 current_beat_id: row.current_beat,
 age_band: row.age_band,
+mode: if row.mode == "free" { "free".to_string() } else { "guided".to_string() },
+free_state: FreeState::from_json(&row.free_state),
 finished: row.finished!= 0,
 row_version: row.row_version,
 history,
@@ -308,9 +329,19 @@ StatusCode::BAD_REQUEST,
 "age_band must be \"3-4\" or \"5-6\"",
 );
 }
+let mode = match req.mode.as_deref() {
+None | Some("guided") => "guided".to_string(),
+Some("free") => "free".to_string(),
+Some(_) => {
+return err(
+StatusCode::BAD_REQUEST,
+"mode must be \"guided\" or \"free\"",
+);
+}
+};
 let id = Uuid::new_v4().to_string();
 // Persist first so a crash between DB and memory cannot lose the session.
-if let Err(e) = db::insert_session(&state.db, &id, &req.age_band, &state.world.version).await
+if let Err(e) = db::insert_session(&state.db, &id, &req.age_band, &state.world.version, &mode).await
 {
 warn!("failed to persist new session {}: {}", id, e);
 return err(StatusCode::INTERNAL_SERVER_ERROR, "failed to create session");
@@ -321,19 +352,22 @@ story_id: state.world.story_id.clone(),
 version: state.world.version.clone(),
 current_beat_id: "B01".to_string(),
 age_band: req.age_band.clone(),
+mode: mode.clone(),
+free_state: FreeState::new(),
 finished: false,
 row_version: 0,
 history: Vec::new(),
 chat_history: Vec::new(),
 };
 state.sessions.write().await.insert(id.clone(), session);
-info!(session_id = %id, age_band = %req.age_band, "session created");
+info!(session_id = %id, age_band = %req.age_band, mode = %mode, "session created");
 Json(CreateSessionResp {
 session_id: id,
 story_id: state.world.story_id.clone(),
 version: state.world.version.clone(),
 current_beat_id: "B01".to_string(),
 age_band: req.age_band,
+mode,
 })
 .into_response()
 }
@@ -355,7 +389,13 @@ session_id: s.id,
 story_id: s.story_id,
 version: s.version,
 age_band: s.age_band,
-current_beat_id: s.current_beat_id,
+mode: s.mode.clone(),
+current_beat_id: s.current_beat_id.clone(),
+covered_beats: if s.mode == "free" {
+s.free_state.covered_sorted()
+} else {
+free_talk::covered_upto(&s.current_beat_id)
+},
 finished: s.finished,
 row_version: s.row_version,
 turns,
@@ -379,13 +419,18 @@ Json(req): Json<TurnReq>,
 ) -> Response {
 let started = Instant::now();
 // Load from SQLite on a miss (server restart resume path).
-match get_or_load_session(&state, &session_id).await {
-Ok(Some(_)) => {}
+let loaded = match get_or_load_session(&state, &session_id).await {
+Ok(Some(s)) => s,
 Ok(None) => return err(StatusCode::NOT_FOUND, "session not found"),
 Err(e) => {
 warn!("session load db error: {}", e);
 return err(StatusCode::INTERNAL_SERVER_ERROR, "session lookup failed");
 }
+};
+// Free-conversation entry: a separate turn flow (post_turn_free). The
+// guided flow below is untouched by free mode.
+if loaded.mode == "free" {
+return post_turn_free(state, session_id, req).await;
 }
 let mut sessions = state.sessions.write().await;
 let Some(session) = sessions.get_mut(&session_id) else {
@@ -609,6 +654,7 @@ fallback,
 wall_ms,
 next_beat_id.as_deref(),
 is_end,
+None,
 )
 .await
 {
@@ -650,50 +696,11 @@ session.finished = true;
 }
 drop(sessions);
 
-// Slice D1: per-turn TTS — synthesize the exact displayed text so the
-// audio always matches the page. Cache by (version, beat, text); a
-// cache hit (e.g. the fixed B08 scripted closing) never re-synthesizes.
-// Synthesis failure falls back to the static beat audio; the turn
-// already committed above, so TTS can never break it.
-let tts_started = Instant::now();
-let tts_key = tts::cache_key(&version, &narrated_id, &text);
-let tts_file = tts::cache_path(&state.tts_cache_dir, &tts_key);
-let (audio_url, tts_audio) = if tts_file.exists() {
-info!(session_id = %session_id, beat_id = %narrated_id, "tts cache hit");
-(format!("/api/audio/tts/{}.wav", tts_key), true)
-} else {
-match tokio::time::timeout(
-std::time::Duration::from_secs(10),
-state.tts.synthesize(&text),
-)
-.await
-{
-Ok(Ok(bytes)) => {
-// Write temp + rename so a concurrent read never sees a half file.
-let tmp = tts_file.with_extension("wav.tmp");
-let written = match tokio::fs::write(&tmp, &bytes).await {
-Ok(()) => tokio::fs::rename(&tmp, &tts_file).await.is_ok(),
-Err(_) => false,
-};
-if written {
-(format!("/api/audio/tts/{}.wav", tts_key), true)
-} else {
-warn!(session_id = %session_id, beat_id = %narrated_id, "tts cache write failed; static audio fallback");
-let _ = tokio::fs::remove_file(&tmp).await;
-(format!("/api/audio/{}.wav", narrated_id), false)
-}
-}
-Ok(Err(e)) => {
-warn!(session_id = %session_id, beat_id = %narrated_id, "tts synthesis failed ({}); static audio fallback", e);
-(format!("/api/audio/{}.wav", narrated_id), false)
-}
-Err(_) => {
-warn!(session_id = %session_id, beat_id = %narrated_id, "tts synthesis timed out (10s); static audio fallback");
-(format!("/api/audio/{}.wav", narrated_id), false)
-}
-}
-};
-let tts_ms = tts_started.elapsed().as_millis() as i64;
+// Slice D1: per-turn TTS (shared with free mode — see
+// synthesize_turn_audio). The turn is already committed above, so TTS
+// can never break it.
+let (audio_url, tts_audio, tts_ms) =
+synthesize_turn_audio(&state, &session_id, &version, &narrated_id, &text).await;
 
 info!(
 session_id = %session_id, beat_id = %narrated_id,
@@ -717,8 +724,393 @@ fallback,
 intercepted,
 scripted,
 free_speech,
+mode: "guided".to_string(),
+covered_beats: free_talk::covered_upto(&narrated_id),
 })
 .into_response()
+}
+
+/// Slice D1: per-turn TTS — synthesize the exact displayed text so the
+/// audio always matches the page. Cache by (version, beat, text); a
+/// cache hit (e.g. the fixed B08 scripted closing) never re-synthesizes.
+/// Synthesis failure falls back to the static beat audio.
+/// Returns (audio_url, tts_audio, tts_ms).
+async fn synthesize_turn_audio(
+state: &SharedState,
+session_id: &str,
+version: &str,
+beat_id: &str,
+text: &str,
+) -> (String, bool, i64) {
+let tts_started = Instant::now();
+let tts_key = tts::cache_key(version, beat_id, text);
+let tts_file = tts::cache_path(&state.tts_cache_dir, &tts_key);
+let (audio_url, tts_audio) = if tts_file.exists() {
+info!(session_id = %session_id, beat_id = %beat_id, "tts cache hit");
+(format!("/api/audio/tts/{}.wav", tts_key), true)
+} else {
+match tokio::time::timeout(
+std::time::Duration::from_secs(10),
+state.tts.synthesize(text),
+)
+.await
+{
+Ok(Ok(bytes)) => {
+// Write temp + rename so a concurrent read never sees a half file.
+let tmp = tts_file.with_extension("wav.tmp");
+let written = match tokio::fs::write(&tmp, &bytes).await {
+Ok(()) => tokio::fs::rename(&tmp, &tts_file).await.is_ok(),
+Err(_) => false,
+};
+if written {
+(format!("/api/audio/tts/{}.wav", tts_key), true)
+} else {
+warn!(session_id = %session_id, beat_id = %beat_id, "tts cache write failed; static audio fallback");
+let _ = tokio::fs::remove_file(&tmp).await;
+(format!("/api/audio/{}.wav", beat_id), false)
+}
+}
+Ok(Err(e)) => {
+warn!(session_id = %session_id, beat_id = %beat_id, "tts synthesis failed ({}); static audio fallback", e);
+(format!("/api/audio/{}.wav", beat_id), false)
+}
+Err(_) => {
+warn!(session_id = %session_id, beat_id = %beat_id, "tts synthesis timed out (10s); static audio fallback");
+(format!("/api/audio/{}.wav", beat_id), false)
+}
+}
+};
+let tts_ms = tts_started.elapsed().as_millis() as i64;
+(audio_url, tts_audio, tts_ms)
+}
+
+// ---------- free-conversation entry ("自由聊故事") ----------
+//
+// The guided flow above is untouched. A free session narrates inside the
+// story framework (see qwen::system_prompt_for_free) instead of the fixed
+// main line, and the free_talk progress tracker guards every reply:
+// stay / advance one beat / regenerate once on skip-or-spoiler, else fall
+// back to the current-beat world narration. Free speech never moves the
+// story; only continue turns do. B08 is the same fixed scripted closing
+// as guided mode, with no model call.
+async fn post_turn_free(
+state: SharedState,
+session_id: String,
+req: TurnReq,
+) -> Response {
+let started = Instant::now();
+let mut sessions = state.sessions.write().await;
+let Some(session) = sessions.get_mut(&session_id) else {
+return err(StatusCode::NOT_FOUND, "session not found");
+};
+if session.finished {
+return err(StatusCode::CONFLICT, "session finished (story ended at B08)");
+}
+// Self-heal: the tracker current beat always mirrors the session beat.
+let mut free_state = session.free_state.clone();
+free_state.current = session.current_beat_id.clone();
+let age_band = session.age_band.clone();
+let version = session.version.clone();
+let current_id = session.current_beat_id.clone();
+let Some(beat) = state.world.beat(&current_id).cloned() else {
+return err(StatusCode::INTERNAL_SERVER_ERROR, "world file has no such beat");
+};
+let child_text = req.child_text.clone().unwrap_or_default();
+let free_speech = !child_text.trim().is_empty();
+// Any choice_id ("continue" / "start" / empty / anything else) is a
+// continue in free mode: there is no choice matching here.
+let is_start_turn = free_state.covered.is_empty()
+&& matches!(req.choice_id.as_deref(), Some("start") | None)
+&& !free_speech;
+session.history.push((
+current_id.clone(),
+req.choice_id.clone(),
+if free_speech {
+Some(child_text.clone())
+} else {
+req.choice_text.clone()
+},
+));
+let chat_history: Vec<(String, String)> = session.chat_history.clone();
+drop(sessions);
+
+let canonical_alcohol = state.world.canonical_alcohol_explanation().to_string();
+let mut fallback = false;
+let mut intercepted = false;
+let mut scripted = false;
+let mut outcome = Progress::Stay;
+let mut is_end = false;
+
+let text: String;
+if current_id == "B08" {
+// The B08 continue turn delivers the same fixed scripted closing as
+// guided mode; no model call.
+scripted = true;
+text = state.world.scripted_closing().to_string();
+free_state.mark_covered("B08");
+is_end = true;
+info!(session_id = %session_id, beat_id = "B08", "free B08 scripted closing, no model call");
+} else {
+// Nudge: three continue turns in a row re-narrated the same beat.
+let mut extra = String::new();
+if !free_speech && free_state.same_beat_streak >= 3 {
+extra = "孩子想继续听，该讲下一节了".to_string();
+}
+let system = system_prompt_for_free(
+&state.world,
+&age_band,
+&beat,
+&free_state.covered_sorted(),
+&child_text,
+&extra,
+);
+let user = if free_speech {
+format!("孩子（{}岁档）说：{}", age_band, child_text)
+} else {
+format!("孩子（{}岁档）想继续听故事。", age_band)
+};
+let generated = generate_free_reply(&state, &system, &chat_history, &user).await;
+let raw = match generated {
+Some(t) => t,
+None => {
+// Qwen error / timeout / empty content -> world-file fallback.
+fallback = true;
+warn!(session_id = %session_id, beat_id = %current_id, "free Qwen call failed; using world-file fallback narration");
+beat.narration_text.clone()
+}
+};
+// Rule fixes (same as guided): hard-trim to 3 sentences, alcohol rule.
+let (mut fixed, trim_fired, alcohol_fired) =
+rules::apply_rules(&raw, &canonical_alcohol);
+if trim_fired || alcohol_fired {
+info!(session_id = %session_id, beat_id = %current_id, trim = trim_fired, alcohol_rule = alcohol_fired, "free rule fixes applied");
+}
+// Banned-term interception: replace the whole turn with the safe
+// world-file narration and log it.
+if let Some(term) = rules::find_banned_term(&fixed, &state.world.banned_terms) {
+warn!(session_id = %session_id, beat_id = %current_id, term = term, "free BANNED TERM intercepted; replacing turn with safe fallback narration");
+intercepted = true;
+let (safe, _, _) =
+rules::apply_rules(&beat.narration_text, &canonical_alcohol);
+fixed = safe;
+}
+if fixed.trim().is_empty() {
+// Last resort: never return an empty text.
+fallback = true;
+let (safe, _, _) =
+rules::apply_rules(&beat.narration_text, &canonical_alcohol);
+fixed = safe;
+}
+// Progress guardrail (continue turns only; free speech never moves).
+if !free_speech {
+outcome = free_talk::assess(&free_state, &fixed);
+if outcome == Progress::Skip || outcome == Progress::Spoiler {
+let regen_extra = if outcome == Progress::Skip {
+"刚才的回答一下子跳到后面好几节去了，请重新讲，只讲当前这一节，一次只讲一节，别跳到后面"
+} else {
+"刚才的回答提前剧透了后面的情节，请重新讲，只讲当前这一节，不要提老虎被打趴下、不要提故事结尾"
+};
+let system2 = system_prompt_for_free(
+&state.world,
+&age_band,
+&beat,
+&free_state.covered_sorted(),
+&child_text,
+regen_extra,
+);
+if let Some(rt) = generate_free_reply(&state, &system2, &chat_history, &user).await
+{
+if !rt.trim().is_empty() {
+let (mut fixed2, _, _) = rules::apply_rules(&rt, &canonical_alcohol);
+if let Some(term) =
+rules::find_banned_term(&fixed2, &state.world.banned_terms)
+{
+warn!(session_id = %session_id, beat_id = %current_id, term = term, "free regen BANNED TERM intercepted");
+intercepted = true;
+let (safe, _, _) =
+rules::apply_rules(&beat.narration_text, &canonical_alcohol);
+fixed2 = safe;
+}
+if !fixed2.trim().is_empty() {
+let outcome2 = free_talk::assess(&free_state, &fixed2);
+if outcome2 != Progress::Skip && outcome2 != Progress::Spoiler {
+fixed = fixed2;
+outcome = outcome2;
+}
+}
+}
+}
+// Still skipping/spoiling after the regen: fall back to the
+// current-beat world narration (never emit the bad reply).
+if outcome == Progress::Skip || outcome == Progress::Spoiler {
+warn!(session_id = %session_id, beat_id = %current_id, outcome = ?outcome, "free progress guardrail fallback to world narration");
+fallback = true;
+let (safe, _, _) =
+rules::apply_rules(&beat.narration_text, &canonical_alcohol);
+fixed = safe;
+outcome = Progress::Stay;
+}
+}
+if is_start_turn {
+// The first B01 narration is not a "re-narration": mark it covered
+// without touching the streak.
+free_state.mark_covered(&current_id);
+} else {
+free_talk::apply_outcome(&mut free_state, &outcome);
+}
+}
+text = fixed;
+}
+
+// The narrated beat is the tracker's current beat after the turn
+// (== the beat whose content was told); null next only at the B08 end.
+let narrated_id = free_state.current.clone();
+let next_beat_id = if is_end {
+None
+} else {
+Some(narrated_id.clone())
+};
+let choices = vec![ChoiceOut {
+id: "continue".to_string(),
+label: "继续讲".to_string(),
+}];
+let covered_beats = free_state.covered_sorted();
+let wall_ms = started.elapsed().as_millis() as i64;
+
+// Commit the turn: persist to SQLite FIRST (turn row + optimistic
+// session update + free_state in one transaction), then update
+// in-memory state. If the DB commit fails, the session is NOT advanced.
+let mut sessions = state.sessions.write().await;
+if let Some(session) = sessions.get_mut(&session_id) {
+let choices_json = if free_speech {
+serde_json::json!({ "child_text": child_text, "choice_text": child_text }).to_string()
+} else {
+match (&req.choice_id, &req.choice_text) {
+(None, None) => "{}".to_string(),
+(cid, ctext) => serde_json::json!({
+"choice_id": cid,
+"choice_text": ctext,
+})
+.to_string(),
+}
+};
+match db::commit_turn(
+&state.db,
+&session_id,
+session.row_version,
+&narrated_id,
+&text,
+&choices_json,
+fallback,
+wall_ms,
+next_beat_id.as_deref(),
+is_end,
+Some(&free_state.to_json()),
+)
+.await
+{
+Ok(true) => {
+session.row_version += 1;
+}
+Ok(false) => {
+warn!(session_id = %session_id, beat_id = %narrated_id, "free optimistic row_version conflict; turn not committed");
+return err(
+StatusCode::CONFLICT,
+"session was modified concurrently; retry the turn",
+);
+}
+Err(e) => {
+warn!(session_id = %session_id, beat_id = %narrated_id, "free failed to persist turn: {}", e);
+return err(StatusCode::INTERNAL_SERVER_ERROR, "failed to persist turn");
+}
+}
+let history_user = if free_speech {
+format!("孩子说：{}", child_text)
+} else {
+"孩子想继续听故事。".to_string()
+};
+session.chat_history.push(("user".to_string(), history_user));
+session.chat_history.push(("assistant".to_string(), text.clone()));
+if session.chat_history.len() > 6 {
+let excess = session.chat_history.len() - 6;
+session.chat_history.drain(..excess);
+}
+session.free_state = free_state.clone();
+match &next_beat_id {
+Some(nb) => session.current_beat_id = nb.clone(),
+None => {
+session.finished = true;
+}
+}
+}
+drop(sessions);
+
+let (audio_url, tts_audio, tts_ms) =
+synthesize_turn_audio(&state, &session_id, &version, &narrated_id, &text).await;
+
+info!(
+session_id = %session_id, beat_id = %narrated_id,
+next_beat_id =?next_beat_id, wall_ms = wall_ms,
+tts_ms = tts_ms, tts_audio = tts_audio,
+free_speech = free_speech, outcome = ?outcome,
+fallback = fallback, intercepted = intercepted, scripted = scripted,
+sentences = rules::sentence_count(&text),
+"free turn done"
+);
+Json(TurnResp {
+session_id: session_id.clone(),
+beat_id: narrated_id.clone(),
+next_beat_id,
+text,
+audio_url,
+tts_audio,
+choices,
+is_end,
+fallback,
+intercepted,
+scripted,
+free_speech,
+mode: "free".to_string(),
+covered_beats,
+})
+.into_response()
+}
+
+/// One model call for a free turn, plus the retry-once rule when the first
+/// attempt exceeds 3 sentences (same mechanism as guided mode).
+/// Returns None when the model call fails entirely (caller falls back).
+async fn generate_free_reply(
+state: &SharedState,
+system: &str,
+chat_history: &[(String, String)],
+user: &str,
+) -> Option<String> {
+let mut generated: Option<String> = None;
+match state.qwen.chat(system, chat_history, user).await {
+Ok(t) => {
+generated = Some(t);
+}
+Err(e) => {
+warn!("free Qwen call failed: {}", e);
+}
+}
+if let Some(t) = &generated {
+if rules::sentence_count(t) > 3 {
+let retry_system = format!("{}\n", system);
+match state.qwen.chat(&retry_system, chat_history, user).await {
+Ok(rt) if !rt.trim().is_empty() => {
+generated = Some(rt);
+}
+Ok(_) => {
+warn!("free retry returned empty content; keeping first attempt");
+}
+Err(e) => {
+warn!("free retry failed ({}); keeping first attempt", e);
+}
+}
+}
+}
+generated
 }
 
 async fn serve_audio(
@@ -812,10 +1204,12 @@ async fn post_stt(State(state): State<SharedState>, Json(req): Json<SttReq>) -> 
 // session's current beat is the question being asked), else explicit.
 let mut age_band = "3-4".to_string();
 let mut beat_id = req.beat_id.clone();
+let mut is_free = false;
 if let Some(sid) = &req.session_id {
 match get_or_load_session(&state, sid).await {
 Ok(Some(s)) => {
 age_band = s.age_band.clone();
+is_free = s.mode == "free";
 if beat_id.is_none() {
 beat_id = Some(s.current_beat_id.clone());
 }
@@ -876,6 +1270,13 @@ StatusCode::SERVICE_UNAVAILABLE,
 match resp.json::<serde_json::Value>().await {
 Ok(mut v) => {
 v["stt_available"] = serde_json::json!(true);
+// Free mode: no choice matching — the client treats every transcript
+// as free speech. Guided sessions keep the match. Unknown/absent
+// session_id also keeps the current behavior.
+if is_free {
+v["matched_choice_id"] = serde_json::Value::Null;
+v["fallback"] = serde_json::json!(false);
+}
 (Json(v)).into_response()
 }
 Err(e) => {

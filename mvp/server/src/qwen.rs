@@ -454,6 +454,88 @@ pub fn system_prompt_for_free_speech(
     )
 }
 
+/// System prompt for the free-conversation entry (slice "自由聊故事").
+/// The whole story FRAMEWORK goes into the prompt — the eight-beat outline,
+/// characters, places, facts and safety red lines — and the model conducts
+/// a free voice conversation inside it, deciding when to move through the
+/// story. The verbatim text is NOT fixed (unlike guided mode); the server
+/// post-checks every reply (rules.rs + the free_talk progress tracker).
+///
+/// `current_beat`: the beat being told now. `covered`: beats already told.
+/// `child_text`: what the child just said ("" on a continue turn).
+/// `extra`: an optional per-turn instruction appended verbatim — the
+/// same-beat nudge ("孩子想继续听，该讲下一节了") or a regeneration
+/// instruction ("一次只讲一节，别跳到后面" / steer-back after a spoiler).
+pub fn system_prompt_for_free(
+    world: &crate::world::World,
+    age_band: &str,
+    current_beat: &crate::world::Beat,
+    covered: &[String],
+    child_text: &str,
+    extra: &str,
+) -> String {
+    let facts = world.facts.join("；");
+    let banned = if world.banned_terms.is_empty() {
+        "打死、血、杀、咬死".to_string()
+    } else {
+        world.banned_terms.join("、")
+    };
+    let age_guidance = match age_band {
+        "5-6" => "孩子5-6岁：可以用简单成语与因果句（因为……所以……），新词一轮最多2个并当场解释。",
+        _ => "孩子3-4岁：单句尽量短，约不超过10个字；新词一轮最多1个并当场解释。",
+    };
+    let covered_line = if covered.is_empty() {
+        "还没讲完任何一节，从第一节开始讲。".to_string()
+    } else {
+        format!("已经讲过的节：{}。", covered.join("、"))
+    };
+    let extra_line = if extra.trim().is_empty() {
+        String::new()
+    } else {
+        format!("本轮特别提醒：{}。", extra.trim())
+    };
+    let said_line = if child_text.trim().is_empty() {
+        "孩子想继续听故事。".to_string()
+    } else {
+        format!("孩子刚才说：{}", child_text)
+    };
+    format!(
+        "你是给3-6岁孩子讲《水浒传》武松打虎的讲故事人，用中文跟孩子自由聊天讲故事。\n\
+        故事框架（整个故事只能按这个框架讲，不许编新人物、新地点、新情节）：\n\
+        故事：《水浒传》武松打虎，人物只有{characters}；地点只有{places}；武松只带一根哨棒。\n\
+        八节大纲（按顺序讲）：{outline}\n\
+        事实库：{facts}\n\
+        安全线：{safety}\n\
+        当前在讲第 {beat_id} 节（{title}）：{narration}\n\
+        {covered_line}\n\
+        聊天规则（必须遵守）：\n\
+        1. 每轮只说2-3句短句，最多三句，单句尽量短；每轮结尾问孩子一个问题。\n\
+        2. 一节一节按顺序讲：当前节没讲完、孩子还想听，就继续讲当前节；当前节讲完了、孩子想继续，再讲下一节；一次只讲一节，绝不跳到后面去。孩子点“继续讲”，就是当前节听够了、想听下一节：如果当前节已经讲过，就讲下一节，不要重复讲同一节；只有孩子说“再讲一遍”或问起当前节的事，才重复讲当前节。\n\
+        3. 孩子问后面的事（比如老虎怎么样了、故事结尾是什么），只简单答一句安抚他，绝不提前讲后面的情节，更不许剧透老虎最后怎么样，然后把他带回当前节。\n\
+        4. 孩子跑题（问天气、要吃东西、聊别的东西），先简单接一句，再带回故事，绝不跟着聊跑题。\n\
+        5. 绝不使用这些词：{banned}；绝不写老虎吃人、武松受伤流血。\n\
+        6. 讲到酒时必须说：酒是大人才喝的，小朋友不能喝酒，喝了会头晕、会生病。绝不说酒好喝，绝不劝孩子喝酒。\n\
+        7. 老虎是吃肉的大动物，很危险；遇到它要先躲开、再自保、再大声喊大人。武松用哨棒把老虎打趴下，老虎爬起来逃进深山，不写打死。\n\
+        8. 用口语、叠词和象声词（慢慢地、悄悄地、咚咚咚、嗷呜——），不要文言，不要说教超过两句。\n\
+        {extra_line}\n\
+        {age_guidance}\n\
+        {said_line}",
+        characters = world.character_names(),
+        places = world.place_names(),
+        outline = world.framework_outline(),
+        facts = facts,
+        safety = world.safety_line,
+        beat_id = current_beat.id,
+        title = current_beat.title,
+        narration = current_beat.narration_text,
+        covered_line = covered_line,
+        banned = banned,
+        extra_line = extra_line,
+        age_guidance = age_guidance,
+        said_line = said_line,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,6 +613,76 @@ mod tests {
         assert!(
             prompt.contains("你想选哪一个呀？"),
             "prompt must steer the child back to the choices"
+        );
+    }
+
+    #[test]
+    fn free_prompt_carries_framework_and_red_lines() {
+        let world: World = serde_json::from_str(
+            r#"{
+            "story_id": "wusong-fights-tiger", "version": "0.2",
+            "facts": ["武松去阳谷县看哥哥武大郎"],
+            "must_not_reveal": ["老虎被打趴下"],
+            "safety_line": "遇到危险要大声喊大人。",
+            "banned_terms": ["打死", "血", "杀", "咬死"],
+            "alcohol_explanation": "",
+            "characters": [{"name": "武松"}, {"name": "大老虎"}],
+            "places": [{"name": "阳谷县"}, {"name": "景阳冈"}],
+            "beats": [
+                {"id": "B01", "title": "出发", "narration_text": "武松出发了。", "interaction": "问一问", "next_beat_id": "B02"},
+                {"id": "B02", "title": "酒店喝酒", "narration_text": "武松喝了十八碗酒。", "interaction": "数一数", "next_beat_id": "B03"},
+                {"id": "B03", "title": "店家提醒", "narration_text": "店家说别上山。", "interaction": "二选一", "next_beat_id": "B04"},
+                {"id": "B04", "title": "上山", "narration_text": "武松走上景阳冈。", "interaction": "学声音", "next_beat_id": "B05"},
+                {"id": "B05", "title": "老虎来了", "narration_text": "大老虎跳出来了。", "interaction": "怎么办", "next_beat_id": "B06"},
+                {"id": "B06", "title": "打趴老虎", "narration_text": "武松把老虎打趴下了。", "interaction": "为什么跑", "next_beat_id": "B07"},
+                {"id": "B07", "title": "天亮下山", "narration_text": "天亮了，武松下山。", "interaction": "做什么", "next_beat_id": "B08"},
+                {"id": "B08", "title": "结尾点题", "narration_text": "故事讲完啦。", "interaction": "复述", "next_beat_id": null}
+            ]
+        }"#,
+        )
+        .unwrap();
+        let beat = world.beat("B02").unwrap();
+        let prompt = system_prompt_for_free(
+            &world,
+            "3-4",
+            beat,
+            &["B01".to_string()],
+            "武松喝了几碗酒？",
+            "",
+        );
+        // Framework: whole eight-beat outline + characters + places.
+        for id in ["B01", "B02", "B03", "B04", "B05", "B06", "B07", "B08"] {
+            assert!(prompt.contains(id), "free prompt must outline beat {}", id);
+        }
+        assert!(prompt.contains("武松"), "free prompt must name the characters");
+        assert!(prompt.contains("景阳冈"), "free prompt must name the places");
+        assert!(
+            prompt.contains("已经讲过的节：B01"),
+            "free prompt must state the covered beats"
+        );
+        // Red lines: banned terms, alcohol rule, no-spoiler instruction.
+        assert!(prompt.contains("打死、血、杀、咬死"), "free prompt must list banned terms");
+        assert!(prompt.contains("小朋友不能喝酒"), "free prompt must carry the alcohol rule");
+        assert!(prompt.contains("绝不提前讲后面的情节"), "free prompt must forbid spoiling");
+        assert!(prompt.contains("最多三句"), "free prompt must cap at three sentences");
+        assert!(prompt.contains("武松喝了几碗酒？"), "free prompt must carry the child's words");
+        assert!(prompt.contains("一次只讲一节"), "free prompt must forbid skipping beats");
+        assert!(
+            prompt.contains("当前节听够了"),
+            "free prompt must treat 继续讲 as wanting the next beat"
+        );
+        // Extra instruction is appended verbatim.
+        let with_nudge = system_prompt_for_free(
+            &world,
+            "3-4",
+            beat,
+            &["B01".to_string()],
+            "",
+            "孩子想继续听，该讲下一节了",
+        );
+        assert!(
+            with_nudge.contains("孩子想继续听，该讲下一节了"),
+            "extra instruction must reach the prompt"
         );
     }
 

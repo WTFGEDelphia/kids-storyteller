@@ -43,6 +43,20 @@
       </div>
     </fieldset>
 
+    <fieldset class="mode-picker">
+      <legend>想怎么听故事？</legend>
+      <div class="mode-options">
+        <button type="button" class="mode-btn selected" data-mode="guided" aria-pressed="true">
+          <span class="mode-name">跟着故事走</span>
+          <span class="mode-desc">按顺序讲 · 每节选一选</span>
+        </button>
+        <button type="button" class="mode-btn" data-mode="free" aria-pressed="false">
+          <span class="mode-name">自由聊故事</span>
+          <span class="mode-desc">随便聊 · 想问就问</span>
+        </button>
+      </div>
+    </fieldset>
+
     <button id="start-btn" class="btn btn-primary btn-big" type="button">▶ 开始讲故事</button>
     <p id="health-line" class="health-line">正在检查服务器……</p>
 
@@ -68,7 +82,7 @@
   <!-- ============ 讲故事画面 ============ -->
   <main id="screen-story" class="screen hidden">
     <div class="progress">
-      <div class="progress-text"><span id="progress-label">第 1 / 8 节</span> · <span id="beat-title">出发</span></div>
+      <div class="progress-text"><span id="progress-label">第 1 / 8 节</span> · <span id="beat-title">出发</span> · <span id="mode-tag">跟着故事走</span></div>
       <div class="progress-bar"><div id="progress-fill" class="progress-fill" style="width: 12.5%"></div></div>
     </div>
 

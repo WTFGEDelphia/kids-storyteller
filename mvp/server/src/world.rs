@@ -22,6 +22,12 @@ pub struct World {
     pub banned_terms: Vec<String>,
     #[serde(default)]
     pub alcohol_explanation: String,
+    /// Characters / places from the world file (free-mode framework prompt).
+    /// Only the names are modelled; unknown fields are ignored.
+    #[serde(default)]
+    pub characters: Vec<NamedItem>,
+    #[serde(default)]
+    pub places: Vec<NamedItem>,
     #[serde(default)]
     pub beats: Vec<Beat>,
 }
@@ -47,6 +53,48 @@ impl World {
             .map(|b| b.narration_text.as_str())
             .unwrap_or("")
     }
+
+    /// Character names for the free-mode framework prompt, e.g. 武松、武大郎.
+    pub fn character_names(&self) -> String {
+        self.characters
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+
+    /// Place names for the free-mode framework prompt.
+    pub fn place_names(&self) -> String {
+        self.places
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+
+    /// One-line framework outline: "B01 出发：武松出发了。；B02 酒店喝酒：…".
+    /// Each beat is reduced to its title + first narration sentence so the
+    /// model gets the whole story shape without the full script.
+    pub fn framework_outline(&self) -> String {
+        self.beats
+            .iter()
+            .map(|b| {
+                let first = crate::rules::split_sentences(&b.narration_text)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                format!("{} {}：{}", b.id, b.title, first)
+            })
+            .collect::<Vec<_>>()
+            .join("；")
+    }
+}
+
+/// A named world item (character or place); only `name` is used.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NamedItem {
+    #[serde(default)]
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

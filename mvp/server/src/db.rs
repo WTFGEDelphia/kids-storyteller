@@ -59,6 +59,10 @@ pub struct SessionRow {
     pub row_version: i64,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Free-conversation entry (migration 0003): "guided" | "free".
+    pub mode: String,
+    /// Free-mode progress JSON; '{}' for guided sessions.
+    pub free_state: String,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -92,17 +96,19 @@ pub async fn insert_session(
     id: &str,
     age_band: &str,
     story_version: &str,
+    mode: &str,
 ) -> Result<(), sqlx::Error> {
     let now = now_secs();
     sqlx::query(
         "INSERT INTO sessions (id, age_band, story_version, current_beat, finished, \
-         row_version, created_at, updated_at) VALUES (?, ?, ?, 'B01', 0, 0, ?, ?)",
+         row_version, created_at, updated_at, mode, free_state) VALUES (?, ?, ?, 'B01', 0, 0, ?, ?, ?, '{}')",
     )
     .bind(id)
     .bind(age_band)
     .bind(story_version)
     .bind(now)
     .bind(now)
+    .bind(mode)
     .execute(pool)
     .await?;
     Ok(())
@@ -144,6 +150,8 @@ pub async fn last_turns(
 /// row_version) in one transaction. Returns Ok(false) if the session row
 /// was concurrently modified (row_version mismatch) — the caller must
 /// treat that as a 409 and not advance the in-memory session either.
+/// `free_state_json`: Some(new JSON) in free mode (persisted alongside
+/// the beat advance); None in guided mode (column untouched).
 pub async fn commit_turn(
     pool: &DbPool,
     session_id: &str,
@@ -155,6 +163,7 @@ pub async fn commit_turn(
     latency_ms: i64,
     next_beat: Option<&str>,
     finished: bool,
+    free_state_json: Option<&str>,
 ) -> Result<bool, sqlx::Error> {
     let now = now_secs();
     let mut tx = pool.begin().await?;
@@ -172,17 +181,32 @@ pub async fn commit_turn(
     .execute(&mut *tx)
     .await?;
     let next = next_beat.unwrap_or(beat_id);
-    let res = sqlx::query(
-        "UPDATE sessions SET current_beat = ?, finished = ?, row_version = row_version + 1, \
-         updated_at = ? WHERE id = ? AND row_version = ?",
-    )
-    .bind(next)
-    .bind(if finished { 1 } else { 0 })
-    .bind(now)
-    .bind(session_id)
-    .bind(expected_row_version)
-    .execute(&mut *tx)
-    .await?;
+    let res = if let Some(fs) = free_state_json {
+        sqlx::query(
+            "UPDATE sessions SET current_beat = ?, finished = ?, row_version = row_version + 1, \
+             updated_at = ?, free_state = ? WHERE id = ? AND row_version = ?",
+        )
+        .bind(next)
+        .bind(if finished { 1 } else { 0 })
+        .bind(now)
+        .bind(fs)
+        .bind(session_id)
+        .bind(expected_row_version)
+        .execute(&mut *tx)
+        .await?
+    } else {
+        sqlx::query(
+            "UPDATE sessions SET current_beat = ?, finished = ?, row_version = row_version + 1, \
+             updated_at = ? WHERE id = ? AND row_version = ?",
+        )
+        .bind(next)
+        .bind(if finished { 1 } else { 0 })
+        .bind(now)
+        .bind(session_id)
+        .bind(expected_row_version)
+        .execute(&mut *tx)
+        .await?
+    };
     if res.rows_affected() == 0 {
         tx.rollback().await?;
         return Ok(false);
@@ -622,15 +646,17 @@ mod tests {
     #[tokio::test]
     async fn session_turn_roundtrip_with_optimistic_lock() {
         let pool = mem_pool().await;
-        insert_session(&pool, "sess-1", "3-4", "0.2").await.unwrap();
+        insert_session(&pool, "sess-1", "3-4", "0.2", "guided").await.unwrap();
         let row = get_session(&pool, "sess-1").await.unwrap().unwrap();
         assert_eq!(row.current_beat, "B01");
         assert_eq!(row.row_version, 0);
+        assert_eq!(row.mode, "guided");
+        assert_eq!(row.free_state, "{}");
 
         // Commit turn B01 -> B02.
         let ok = commit_turn(
             &pool, "sess-1", 0, "B01", "从前……", "{\"choice_id\":\"c1\"}", false, 123,
-            Some("B02"), false,
+            Some("B02"), false, None,
         )
         .await
         .unwrap();
@@ -641,7 +667,7 @@ mod tests {
 
         // Stale row_version must be rejected and must NOT insert a turn.
         let ok = commit_turn(
-            &pool, "sess-1", 0, "B02", "后来……", "{}", false, 10, Some("B03"), false,
+            &pool, "sess-1", 0, "B02", "后来……", "{}", false, 10, Some("B03"), false, None,
         )
         .await
         .unwrap();
@@ -650,7 +676,7 @@ mod tests {
 
         // Correct version commits.
         let ok = commit_turn(
-            &pool, "sess-1", 1, "B02", "后来……", "{}", false, 10, Some("B03"), false,
+            &pool, "sess-1", 1, "B02", "后来……", "{}", false, 10, Some("B03"), false, None,
         )
         .await
         .unwrap();
@@ -659,6 +685,36 @@ mod tests {
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].beat_id, "B01");
         assert_eq!(turns[1].beat_id, "B02");
+    }
+
+    #[tokio::test]
+    async fn free_session_persists_mode_and_free_state() {
+        let pool = mem_pool().await;
+        insert_session(&pool, "sess-free", "3-4", "0.2", "free").await.unwrap();
+        let row = get_session(&pool, "sess-free").await.unwrap().unwrap();
+        assert_eq!(row.mode, "free");
+        assert_eq!(row.free_state, "{}");
+        // A free turn commit persists the tracker JSON alongside the beat.
+        let fs = "{\"covered\":[\"B01\"],\"current\":\"B02\",\"same_beat_streak\":0}";
+        let ok = commit_turn(
+            &pool, "sess-free", 0, "B02", "走到小酒店……", "{\"choice_id\":\"continue\"}",
+            false, 50, Some("B02"), false, Some(fs),
+        )
+        .await
+        .unwrap();
+        assert!(ok);
+        let row = get_session(&pool, "sess-free").await.unwrap().unwrap();
+        assert_eq!(row.current_beat, "B02");
+        assert_eq!(row.free_state, fs);
+        // A guided commit (None) leaves free_state untouched.
+        let ok = commit_turn(
+            &pool, "sess-free", 1, "B02", "后来……", "{}", false, 10, Some("B02"), false, None,
+        )
+        .await
+        .unwrap();
+        assert!(ok);
+        let row = get_session(&pool, "sess-free").await.unwrap().unwrap();
+        assert_eq!(row.free_state, fs);
     }
 
     #[tokio::test]
