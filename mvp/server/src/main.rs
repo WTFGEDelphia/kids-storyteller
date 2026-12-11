@@ -851,21 +851,45 @@ free_state.mark_covered("B08");
 is_end = true;
 info!(session_id = %session_id, beat_id = "B08", "free B08 scripted closing, no model call");
 } else {
-// Nudge: three continue turns in a row re-narrated the same beat.
-let mut extra = String::new();
-if !free_speech && free_state.same_beat_streak >= 3 {
-extra = "孩子想继续听，该讲下一节了".to_string();
+// Force-advance: a continue turn ("继续讲", incl. auto-play) after the
+// story has already stayed on this beat twice must move forward. The
+// old >=3 nudge let the model linger on B01 for five turns while
+// auto-play was on, and the Skip fallback replayed the B01 opening
+// text, which sounded like the story restarting from section 1.
+// The beat this turn narrates is the next beat when forcing, else the
+// current beat; every fallback below uses the target beat so the story
+// only ever moves forward, never rewinds.
+let next_beat = beat
+.next_beat_id
+.as_deref()
+.and_then(|id| state.world.beat(id).cloned());
+let force_advance =
+free_talk::should_force_advance(&free_state, free_speech) && next_beat.is_some();
+let target_beat = match (force_advance, &next_beat) {
+(true, Some(nb)) => nb.clone(),
+_ => beat.clone(),
+};
+let target_id = target_beat.id.clone();
+if force_advance {
+info!(session_id = %session_id, beat_id = %current_id, next_beat_id = %target_id, streak = free_state.same_beat_streak, "free force-advance: same beat stayed twice, narrating next beat");
 }
+let extra = if force_advance {
+format!("孩子已经听够了上一节，现在必须讲第 {} 节，别再讲上一节", target_id)
+} else {
+String::new()
+};
 let system = system_prompt_for_free(
 &state.world,
 &age_band,
-&beat,
+&target_beat,
 &free_state.covered_sorted(),
 &child_text,
 &extra,
 );
 let user = if free_speech {
 format!("孩子（{}岁档）说：{}", age_band, child_text)
+} else if force_advance {
+format!("孩子（{}岁档）想继续听故事，请讲下一节。", age_band)
 } else {
 format!("孩子（{}岁档）想继续听故事。", age_band)
 };
@@ -873,10 +897,11 @@ let generated = generate_free_reply(&state, &system, &chat_history, &user).await
 let raw = match generated {
 Some(t) => t,
 None => {
-// Qwen error / timeout / empty content -> world-file fallback.
+// Qwen error / timeout / empty content -> world-file fallback
+// narration of the TARGET beat (forward, never a rewind).
 fallback = true;
 warn!(session_id = %session_id, beat_id = %current_id, "free Qwen call failed; using world-file fallback narration");
-beat.narration_text.clone()
+target_beat.narration_text.clone()
 }
 };
 // Rule fixes (same as guided): hard-trim to 3 sentences, alcohol rule.
@@ -886,19 +911,19 @@ if trim_fired || alcohol_fired {
 info!(session_id = %session_id, beat_id = %current_id, trim = trim_fired, alcohol_rule = alcohol_fired, "free rule fixes applied");
 }
 // Banned-term interception: replace the whole turn with the safe
-// world-file narration and log it.
+// world-file narration of the target beat and log it.
 if let Some(term) = rules::find_banned_term(&fixed, &state.world.banned_terms) {
 warn!(session_id = %session_id, beat_id = %current_id, term = term, "free BANNED TERM intercepted; replacing turn with safe fallback narration");
 intercepted = true;
 let (safe, _, _) =
-rules::apply_rules(&beat.narration_text, &canonical_alcohol);
+rules::apply_rules(&target_beat.narration_text, &canonical_alcohol);
 fixed = safe;
 }
 if fixed.trim().is_empty() {
 // Last resort: never return an empty text.
 fallback = true;
 let (safe, _, _) =
-rules::apply_rules(&beat.narration_text, &canonical_alcohol);
+rules::apply_rules(&target_beat.narration_text, &canonical_alcohol);
 fixed = safe;
 }
 // Progress guardrail (continue turns only; free speech never moves).
@@ -913,7 +938,7 @@ let regen_extra = if outcome == Progress::Skip {
 let system2 = system_prompt_for_free(
 &state.world,
 &age_band,
-&beat,
+&target_beat,
 &free_state.covered_sorted(),
 &child_text,
 regen_extra,
@@ -928,7 +953,7 @@ rules::find_banned_term(&fixed2, &state.world.banned_terms)
 warn!(session_id = %session_id, beat_id = %current_id, term = term, "free regen BANNED TERM intercepted");
 intercepted = true;
 let (safe, _, _) =
-rules::apply_rules(&beat.narration_text, &canonical_alcohol);
+rules::apply_rules(&target_beat.narration_text, &canonical_alcohol);
 fixed2 = safe;
 }
 if !fixed2.trim().is_empty() {
@@ -940,9 +965,29 @@ outcome = outcome2;
 }
 }
 }
-// Still skipping/spoiling after the regen: fall back to the
-// current-beat world narration (never emit the bad reply).
-if outcome == Progress::Skip || outcome == Progress::Spoiler {
+// Forward fallback: a reply that still skips/spoils after the regen —
+// or a forced turn whose reply did not move forward — is replaced
+// with the NEXT beat's world narration, never with the current beat's.
+// Replaying the current beat's opening (B01) sounded like the story
+// restarting from section 1. Narrating B08's text is the scripted
+// closing, so that turn also ends the story.
+let need_forward_fallback = outcome == Progress::Skip
+|| outcome == Progress::Spoiler
+|| (force_advance && outcome != Progress::Advance(target_id.clone()));
+if need_forward_fallback {
+if let Some(fb) = next_beat.clone() {
+warn!(session_id = %session_id, beat_id = %current_id, outcome = ?outcome, "free forward fallback to next-beat world narration");
+fallback = true;
+let (safe, _, _) =
+rules::apply_rules(&fb.narration_text, &canonical_alcohol);
+fixed = safe;
+outcome = Progress::Advance(fb.id.clone());
+if fb.id == "B08" {
+is_end = true;
+}
+} else if outcome == Progress::Skip || outcome == Progress::Spoiler {
+// No next beat (only reachable outside B08 if the world file ends
+// early): keep the old safe behaviour.
 warn!(session_id = %session_id, beat_id = %current_id, outcome = ?outcome, "free progress guardrail fallback to world narration");
 fallback = true;
 let (safe, _, _) =
@@ -951,6 +996,13 @@ fixed = safe;
 outcome = Progress::Stay;
 }
 }
+}
+}
+// Progress tracker update — runs for EVERY non-B08 turn, including free
+// speech. (It must NOT live inside the `if !free_speech` guardrail
+// above: a free-speech answer that stays on the beat counts toward the
+// streak, so "继续讲" forces forward after two stays of any kind. The
+// guardrail only decides the outcome; the tracker records it.)
 if is_start_turn {
 // The first B01 narration is not a "re-narration": mark it covered
 // without touching the streak.
@@ -958,6 +1010,12 @@ free_state.mark_covered(&current_id);
 } else {
 free_talk::apply_outcome(&mut free_state, &outcome);
 }
+// If this turn ended up narrating B08's world text through a fallback
+// (model failure / banned term / empty reply on a forced turn), that
+// text IS the scripted closing: end the story here instead of
+// repeating the identical closing on the next turn.
+if !is_end && free_state.current == "B08" && (fallback || intercepted) {
+is_end = true;
 }
 text = fixed;
 }
