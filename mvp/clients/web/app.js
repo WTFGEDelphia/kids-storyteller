@@ -52,6 +52,7 @@ const SERVER_START_HINT = "cargo run（在 mvp/server/ 目录）";
 // ============ 状态 ============
 let sessionId = null;
 let ageBand = "3-4";
+let storyMode = "guided"; // "guided" 跟着故事走 | "free" 自由聊故事
 let currentBeatId = null;
 let currentChoices = []; // [{id, label}]
 let turnPending = false; // 轮次请求进行中：选项按钮置灰 + 提交锁，防重复提交
@@ -82,6 +83,7 @@ const els = {
   healthLine: $("health-line"),
   progressLabel: $("progress-label"),
   beatTitle: $("beat-title"),
+  modeTag: $("mode-tag"),
   progressFill: $("progress-fill"),
   offlineTag: $("offline-tag"),
   storyText: $("story-text"),
@@ -244,7 +246,7 @@ async function startStory() {
     const data = await apiFetch("/api/sessions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ age_band: ageBand }),
+      body: JSON.stringify({ age_band: ageBand, mode: storyMode }),
     });
     sessionId = data.session_id;
     storeSessionId(sessionId);
@@ -296,6 +298,7 @@ async function resumeStory() {
     }
     sessionId = info.session_id;
     ageBand = info.age_band || ageBand;
+    storyMode = info.mode === "free" ? "free" : "guided";
     currentBeatId = info.current_beat_id || "B01";
     els.resumeHint.textContent =
       "上次讲到第 " + beatNumber(currentBeatId) + " / " + TOTAL_BEATS + " 节，继续讲。";
@@ -376,10 +379,11 @@ function renderTurn(data) {
     : "讲到下一节啦，到你说，按住说话；不想说就等一会儿，故事自己会继续讲。");
   setTalkEnabled(true);
 
-  // 进度：第 X / 8 节 + 节拍标题
+  // 进度：第 X / 8 节 + 节拍标题 + 当前讲故事方式
   const n = beatNumber(currentBeatId);
   els.progressLabel.textContent = "第 " + n + " / " + TOTAL_BEATS + " 节";
   els.beatTitle.textContent = BEAT_TITLES[currentBeatId] || currentBeatId;
+  els.modeTag.textContent = data.mode === "free" ? "自由聊故事" : "跟着故事走";
   els.progressFill.style.width = (n / TOTAL_BEATS * 100) + "%";
 
   // 讲述文本：按句分段显示（服务端每轮 2–3 句）
@@ -776,7 +780,7 @@ els.callTalkBtn.addEventListener("pointerup", (event) => {
 els.callTalkBtn.addEventListener("pointerleave", () => stopCallRecording());
 els.callTalkBtn.addEventListener("pointercancel", () => stopCallRecording());
 
-// ============ 年龄选择 / 开始 / 再讲一遍 ============
+// ============ 年龄选择 / 讲故事方式选择 / 开始 / 再讲一遍 ============
 document.querySelectorAll(".age-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     document.querySelectorAll(".age-btn").forEach((b) => {
@@ -786,6 +790,20 @@ document.querySelectorAll(".age-btn").forEach((btn) => {
     btn.classList.add("selected");
     btn.setAttribute("aria-pressed", "true");
     ageBand = btn.dataset.age;
+  });
+});
+
+// 自由聊故事入口：选哪种方式，就按哪种方式建会话。自由聊时选项区只
+// 有“继续讲”，按住说话是主要玩法，自动播提交“继续讲”也能接着讲。
+document.querySelectorAll(".mode-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".mode-btn").forEach((b) => {
+      b.classList.remove("selected");
+      b.setAttribute("aria-pressed", "false");
+    });
+    btn.classList.add("selected");
+    btn.setAttribute("aria-pressed", "true");
+    storyMode = btn.dataset.mode;
   });
 });
 

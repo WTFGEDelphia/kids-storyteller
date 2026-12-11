@@ -143,11 +143,11 @@ export async function checkHealth() {
 	throw new Error('health not ok');
 }
 
-export async function createSession(ageBand) {
+export async function createSession(ageBand, mode) {
 	return apiFetch('/api/sessions', {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ age_band: ageBand })
+		body: JSON.stringify({ age_band: ageBand, mode: mode || 'guided' })
 	});
 }
 

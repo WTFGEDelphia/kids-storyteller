@@ -126,6 +126,43 @@ body {
   box-shadow: 0 0 0 2px var(--accent);
 }
 
+/* 讲故事方式选择（自由聊故事入口）：与年龄选择同一套样式。 */
+.mode-picker { border: none; padding: 0; margin: 20px 0; }
+.mode-picker legend {
+  font-size: 1.25rem;
+  font-weight: 700;
+  text-align: center;
+  width: 100%;
+  margin-bottom: 12px;
+}
+.mode-options {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+.mode-btn {
+  font-family: inherit;
+  background: var(--surface);
+  border: 3px solid var(--border);
+  border-radius: var(--radius);
+  padding: 18px 10px;
+  min-height: 96px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: var(--text);
+}
+.mode-btn .mode-name { font-size: 1.5rem; font-weight: 800; }
+.mode-btn .mode-desc { font-size: 0.95rem; color: var(--muted); }
+.mode-btn.selected {
+  border-color: var(--accent);
+  background: #e6f4ec;
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
 .health-line { text-align: center; color: var(--muted); font-size: 0.95rem; margin: 14px 0 0; }
 .health-line.ok { color: var(--accent); font-weight: 700; }
 .health-line.bad { color: var(--error-border); font-weight: 700; }

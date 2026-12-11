@@ -29,6 +29,7 @@
 	// ============ 状态 ============
 	let screen = $state('start'); // 'start' | 'story' | 'end'
 	let ageBand = $state('3-4');
+	let storyMode = $state('guided'); // 'guided' 跟着故事走 | 'free' 自由聊故事
 	let sessionId = $state(null);
 	let currentBeatId = $state(null);
 	let currentChoices = $state([]); // [{id, label}]
@@ -138,7 +139,7 @@
 		startDisabled = true;
 		showServerError = false;
 		try {
-			const data = await createSession(ageBand);
+			const data = await createSession(ageBand, storyMode);
 			sessionId = data.session_id;
 			storeSessionId(sessionId);
 			refreshStoredSession();
@@ -188,6 +189,7 @@
 			}
 			sessionId = info.session_id;
 			ageBand = info.age_band || ageBand;
+			storyMode = info.mode === 'free' ? 'free' : 'guided';
 			currentBeatId = info.current_beat_id || 'B01';
 			resumeHint =
 				'上次讲到第 ' + beatNumber(currentBeatId) + ' / ' + TOTAL_BEATS + ' 节，继续讲。';
@@ -703,6 +705,32 @@
 				</div>
 			</fieldset>
 
+			<fieldset class="age-picker">
+				<legend>想怎么听故事？</legend>
+				<div class="age-options">
+					<button
+						type="button"
+						class="age-btn"
+						class:selected={storyMode === 'guided'}
+						aria-pressed={storyMode === 'guided'}
+						onclick={() => (storyMode = 'guided')}
+					>
+						<span class="age-num">跟着故事走</span>
+						<span class="age-desc">按顺序讲 · 每节选一选</span>
+					</button>
+					<button
+						type="button"
+						class="age-btn"
+						class:selected={storyMode === 'free'}
+						aria-pressed={storyMode === 'free'}
+						onclick={() => (storyMode = 'free')}
+					>
+						<span class="age-num">自由聊故事</span>
+						<span class="age-desc">随便聊 · 想问就问</span>
+					</button>
+				</div>
+			</fieldset>
+
 			<button
 				class="btn btn-primary btn-big"
 				type="button"
@@ -778,7 +806,8 @@
 			<div class="progress">
 				<div class="progress-text">
 					<span>第 {beatNumber(currentBeatId)} / {TOTAL_BEATS} 节</span> ·
-					<span>{BEAT_TITLES[currentBeatId] || currentBeatId}</span>
+					<span>{BEAT_TITLES[currentBeatId] || currentBeatId}</span> ·
+					<span>{storyMode === 'free' ? '自由聊故事' : '跟着故事走'}</span>
 				</div>
 				<div class="progress-bar">
 					<div class="progress-fill" style="width: {(beatNumber(currentBeatId) / TOTAL_BEATS) * 100}%"></div>

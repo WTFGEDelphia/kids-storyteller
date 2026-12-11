@@ -31,12 +31,50 @@ const CHOICES = CHOICES_BY_BEAT[0];
 
 let turnLog = []; // {choice_id, child_text}
 let lastTurnResponse = null;
+let lastCreateBody = null;
 let sttMode = 'match'; // 'match' | 'free' | 'empty'
 let beatIdx = 0;
+let sessionMode = 'guided'; // 模拟服务端的会话模式
 let delayTurns = false; // 打开时轮次响应挂起，等 releaseTurns() 才回包（模拟等模型回话）
 let releaseTurns = null;
 
 function turnResponse(body) {
+  if (sessionMode === 'free') {
+    // 自由聊故事：只有“继续讲”一个选项；自由说话不推进，继续讲推进一节。
+    if (body.child_text) {
+      return {
+        session_id: 'test-session',
+        beat_id: BEATS[beatIdx],
+        next_beat_id: BEATS[beatIdx],
+        text: '自由聊的回话。',
+        audio_url: '/api/audio/tts/free-' + beatIdx + '.wav',
+        choices: [{ id: 'continue', label: '继续讲' }],
+        is_end: false,
+        fallback: false,
+        free_speech: true,
+        mode: 'free',
+        covered_beats: BEATS.slice(0, beatIdx + 1),
+      };
+    }
+    if (body.choice_id !== 'start') {
+      // continue（或任何别的 choice_id）都当继续讲：推进一节。
+      beatIdx = Math.min(beatIdx + 1, BEATS.length - 1);
+    }
+    const isEnd = BEATS[beatIdx] === 'B08';
+    return {
+      session_id: 'test-session',
+      beat_id: BEATS[beatIdx],
+      next_beat_id: isEnd ? null : BEATS[beatIdx],
+      text: isEnd ? '故事讲完啦，武松勇敢又机灵。' : '自由聊第 ' + (beatIdx + 1) + ' 节。',
+      audio_url: '/api/audio/tts/free-' + beatIdx + '.wav',
+      choices: isEnd ? [] : [{ id: 'continue', label: '继续讲' }],
+      is_end: isEnd,
+      fallback: false,
+      free_speech: false,
+      mode: 'free',
+      covered_beats: BEATS.slice(0, beatIdx + 1),
+    };
+  }
   if (body.child_text) {
     // 自由说话：不推进，返回本节选项 + 回话音频
     return {
@@ -80,7 +118,9 @@ function mockFetch(url, options) {
   }
   if (pathOnly === '/api/sessions' && method === 'POST') {
     beatIdx = 0;
-    return Promise.resolve({ ok: true, status: 200, json: async () => ({ session_id: 'test-session', current_beat_id: 'B01' }) });
+    lastCreateBody = JSON.parse(options.body || '{}');
+    sessionMode = lastCreateBody.mode || 'guided';
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ session_id: 'test-session', current_beat_id: 'B01', mode: sessionMode }) });
   }
   if (pathOnly.startsWith('/api/sessions/') && pathOnly.endsWith('/turns') && method === 'POST') {
     const body = JSON.parse(options.body);
@@ -340,6 +380,59 @@ async function main() {
     await sleep(300);
   }
   check('点选走完到结尾画面', !document.getElementById('screen-end').classList.contains('hidden'));
+
+  console.log('== 12. 自由聊故事入口：模式选择、继续讲、自由说话、自动播');
+  document.getElementById('again-btn').click();
+  await sleep(100);
+  check('默认是跟着故事走', document.querySelector('.mode-btn[data-mode="guided"]').classList.contains('selected'));
+  check('有两个模式按钮', document.querySelectorAll('.mode-btn').length === 2);
+  document.querySelector('.mode-btn[data-mode="free"]').click();
+  await sleep(100);
+  check('点自由聊后选中态切换', document.querySelector('.mode-btn[data-mode="free"]').classList.contains('selected')
+    && !document.querySelector('.mode-btn[data-mode="guided"]').classList.contains('selected'));
+  document.getElementById('start-btn').click();
+  await sleep(300);
+  check('建会话时发了 mode=free', lastCreateBody && lastCreateBody.mode === 'free', JSON.stringify(lastCreateBody));
+  check('自由模式只显示 1 个选项“继续讲”', document.querySelectorAll('.choice-btn').length === 1
+    && document.querySelector('.choice-btn').textContent.includes('继续讲'));
+  check('进度区显示自由聊故事', document.getElementById('mode-tag').textContent.includes('自由聊故事'));
+  check('自由模式回包带 covered_beats', Array.isArray(lastTurnResponse.covered_beats)
+    && lastTurnResponse.covered_beats[0] === 'B01', JSON.stringify(lastTurnResponse.covered_beats));
+  document.querySelector('.choice-btn').click(); // 继续讲 -> B02
+  await sleep(300);
+  check('继续讲推进到 B02', document.getElementById('progress-label').textContent.includes('2 / 8'));
+  check('B02 仍只有继续讲', document.querySelectorAll('.choice-btn').length === 1);
+  // 自由说话：STT 不匹配选项，当 child_text 提交，不推进。
+  endAudio();
+  await sleep(500);
+  sttMode = 'free';
+  talkBtn.dispatchEvent(new window.PointerEvent('pointerdown', { bubbles: true }));
+  await sleep(200);
+  talkBtn.dispatchEvent(new window.PointerEvent('pointerup', { bubbles: true }));
+  await sleep(500);
+  const freeLast = turnLog[turnLog.length - 1];
+  check('自由模式语音以 child_text 提交', freeLast && freeLast.child_text === '我想吃冰淇淋', JSON.stringify(freeLast));
+  await sleep(300);
+  check('自由说话后仍在 B02', document.getElementById('progress-label').textContent.includes('2 / 8'));
+  // 自动播：播完 3 秒自动提交 continue。
+  endAudio();
+  await sleep(500);
+  const fBefore = turnLog.length;
+  await sleep(3500);
+  check('自由模式自动播提交 continue', turnLog.length === fBefore + 1 && turnLog[turnLog.length - 1].choice_id === 'continue',
+    JSON.stringify(turnLog.slice(-1)));
+  await sleep(300);
+  check('自动播后推进到 B03', document.getElementById('progress-label').textContent.includes('3 / 8'));
+  // 切回跟着故事走：选项恢复 2 个，模式标签恢复。
+  document.getElementById('again-btn').click();
+  await sleep(100);
+  document.querySelector('.mode-btn[data-mode="guided"]').click();
+  await sleep(100);
+  document.getElementById('start-btn').click();
+  await sleep(300);
+  check('切回后建会话发了 mode=guided', lastCreateBody && lastCreateBody.mode === 'guided', JSON.stringify(lastCreateBody));
+  check('跟着故事走恢复 2 个选项', document.querySelectorAll('.choice-btn').length === 2);
+  check('进度区显示跟着故事走', document.getElementById('mode-tag').textContent.includes('跟着故事走'));
 
   console.log('');
   if (failures === 0) console.log('ALL CHECKS PASSED');
