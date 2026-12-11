@@ -54,6 +54,7 @@ let sessionId = null;
 let ageBand = "3-4";
 let currentBeatId = null;
 let currentChoices = []; // [{id, label}]
+let turnPending = false; // 轮次请求进行中：选项按钮置灰 + 提交锁，防重复提交
 let serverReachable = false;
 
 // ============ 自动播放（本 slice） ============
@@ -316,8 +317,15 @@ async function resumeStory() {
 
 async function postTurn(choiceId, choiceText, childText) {
   if (!sessionId) return;
+  // 提交锁：倒计时自动提交与点选/语音几乎同时到达时，只发第一轮，
+  // 第二轮直接丢弃，不会把故事多推一节。
+  if (turnPending) return;
+  turnPending = true;
   clearAutoplayTimer(); // 新一轮开始：上一轮的自动推进倒计时作废
-  els.choices.innerHTML = "";
+  // 选项按钮留着但置灰：等模型回话的几秒里，孩子点按能看到按钮是
+  // “等一下”的状态，而不是按钮突然消失、以为按键坏了；置灰的按钮
+  // 点按无效，也就不会重复提交。
+  els.choices.querySelectorAll("button").forEach((b) => { b.disabled = true; });
   els.turnHint.classList.remove("hidden");
   const body = { choice_id: choiceId, choice_text: choiceText };
   // Slice D2：自由说话（打电话模式）——child_text 让服务端在
@@ -341,11 +349,14 @@ async function postTurn(choiceId, choiceText, childText) {
       showScreen("start");
     }
   } finally {
+    turnPending = false;
     els.startBtn.disabled = false;
   }
 }
 
 function renderTurn(data) {
+  // 先停掉上一节的录音，再换文字/音频（见 stopCurrentAudio）。
+  stopCurrentAudio();
   els.turnHint.classList.add("hidden");
   currentBeatId = data.beat_id || currentBeatId;
   currentChoices = Array.isArray(data.choices) ? data.choices : [];
@@ -416,13 +427,23 @@ function renderEnd(data) {
   // 结尾也有音频的话同样尝试播放（带令牌取 blob，绝不把 token 放 URL）
   if (data.audio_url) {
     fetchAudioObjectUrl(data.audio_url).then((url) => {
-      const audio = new Audio(url);
-      audio.play().catch(() => { /* 浏览器拦截自动播放时忽略，结尾无播放按钮 */ });
+      // 结尾复用同一个 audio 播放器（els.audioPlayer），不再 new 一个：
+      // 两个播放器会互相盖着放，结尾文字和上一节的录音会重叠。
+      const player = els.audioPlayer;
+      player.src = url;
+      player.load();
+      player.play().catch(() => { /* 浏览器拦截自动播放时忽略，结尾无播放按钮 */ });
     }).catch(() => { /* 录音加载失败时只看文字 */ });
   }
 }
 
 // ============ 音频（slice 3：带 Bearer 取 blob 再播放） ============
+// 换节前先停掉正在放的录音：新节文字是立刻换的，新录音要下载完才能播，
+// 不停旧的，旧录音会盖在新文字上继续放。已暂停时 pause() 是空操作。
+function stopCurrentAudio() {
+  if (els.audioPlayer) els.audioPlayer.pause();
+}
+
 async function setupAudio(audioUrl) {
   const player = els.audioPlayer;
   audioEnded = false;
@@ -640,10 +661,14 @@ async function sendCallVoice(blob) {
       const choice = currentChoices.find((c) => c.id === data.matched_choice_id);
       showCallStatus("你说的是：“" + transcript + "”，正在讲下一节……");
       await postTurn(data.matched_choice_id, choice ? choice.label : transcript);
+      // 若本轮已被提交锁丢弃（上一轮还在等回话），把说话按钮恢复可用，
+      // 否则麦克风按钮会一直灰着，看起来像坏了。
+      setTalkEnabled(true);
     } else if (transcript) {
       // 没命中选项：自由说话——服务端在本节内回一句，不推进故事。
       showCallStatus("你说的是：“" + transcript + "”，小雅姐姐想一想……");
       await postTurn(null, null, transcript);
+      setTalkEnabled(true);
     } else {
       // 没听清：不调模型，不推进，只提示再说一遍；录音续上。
       showCallStatus("没听清，再说一遍。");
@@ -775,6 +800,7 @@ els.againBtn.addEventListener("click", () => {
     callDiscard = true;
     stopCallRecording();
   }
+  els.audioPlayer.pause(); // 回到开始画面：结尾录音（同一个播放器）也停掉
   sessionId = null;
   storeSessionId("");
   currentBeatId = null;

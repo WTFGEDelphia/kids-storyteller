@@ -3,7 +3,9 @@
 // 模拟服务端：健康检查、建会话、轮次（按节拍推进）、音频 blob、STT。
 // 断言：(1) 播完 3 秒自动提交默认选项并推进；(2) 全程零点击走完 B01–B08；
 // (3) 点选取消倒计时；(4) 自动播暂停开关有效；(5) 按住说话取消倒计时，
-// 命中选项推进、自由说话不推进且之后恢复自动播。
+// 命中选项推进、自由说话不推进且之后恢复自动播；(6) 等模型回话时选项
+// 留着但置灰，重复点按不重复提交；(7) 换节先停旧录音，结尾复用同一个
+// audio 播放器（不 new 第二个 Audio）。
 const fs = require('fs');
 const path = require('path');
 const { JSDOM } = require('jsdom');
@@ -21,6 +23,8 @@ const CHOICES = [
 let turnLog = []; // {choice_id, child_text}
 let sttMode = 'match'; // 'match' | 'free' | 'empty'
 let beatIdx = 0;
+let delayTurns = false; // 打开时轮次响应挂起，等 releaseTurns() 才回包（模拟等模型回话）
+let releaseTurns = null;
 
 function turnResponse(body) {
   if (body.child_text) {
@@ -69,7 +73,14 @@ function mockFetch(url, options) {
   if (pathOnly.startsWith('/api/sessions/') && pathOnly.endsWith('/turns') && method === 'POST') {
     const body = JSON.parse(options.body);
     turnLog.push({ choice_id: body.choice_id || null, child_text: body.child_text || null });
-    return Promise.resolve({ ok: true, status: 200, json: async () => turnResponse(body) });
+    const res = turnResponse(body);
+    if (delayTurns) {
+      return new Promise((resolve) => {
+        releaseTurns = () =>
+          resolve({ ok: true, status: 200, json: async () => res });
+      });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => res });
   }
   if (pathOnly.startsWith('/api/audio/')) {
     return Promise.resolve({
@@ -138,6 +149,18 @@ async function main() {
   // 桩
   window.fetch = mockFetch;
   window.HTMLAudioElement.prototype.play = () => Promise.resolve();
+  // 记 pause() 调用次数：换节时必须先停掉上一节的录音。
+  let pauseCalls = 0;
+  window.HTMLAudioElement.prototype.pause = function () {
+    pauseCalls += 1;
+  };
+  // 记 new Audio() 次数：结尾必须复用同一个 audio 元素，不许再 new 一个。
+  let audioConstructed = 0;
+  const RealAudio = window.Audio;
+  window.Audio = function (...args) {
+    audioConstructed += 1;
+    return new RealAudio(...args);
+  };
   window.URL.createObjectURL = () => 'blob:fake-audio';
   window.URL.revokeObjectURL = () => {};
   window.MediaRecorder = makeFakeMediaRecorder(window);
@@ -249,6 +272,45 @@ async function main() {
   await sleep(500);
   check('空转录没有产生新轮次', turnLog.length === eBefore, 'turns: ' + turnLog.length);
   check('提示没听清', document.getElementById('call-status').textContent.includes('没听清'));
+
+  console.log('== 9. 等模型回话时选项留着但置灰，重复点按不重复提交');
+  document.getElementById('again-btn').click();
+  await sleep(100);
+  document.getElementById('start-btn').click();
+  await sleep(300);
+  turnLog = [];
+  delayTurns = true;
+  document.querySelector('.choice-btn').click(); // 发一轮，响应挂起
+  await sleep(200);
+  check('等回话时选项还在（2 个）', document.querySelectorAll('.choice-btn').length === 2);
+  check('等回话时选项置灰不可点', document.querySelector('.choice-btn').disabled === true);
+  const nPending = turnLog.length;
+  document.querySelector('.choice-btn').click(); // 置灰按钮：浏览器不派发 click，不应多提交
+  await sleep(200);
+  check('置灰按钮点按不产生新轮次', turnLog.length === nPending, 'turns: ' + turnLog.length);
+  releaseTurns();
+  await sleep(300);
+  delayTurns = false;
+  check('回话后只提交了一轮', turnLog.length === 1, 'turns: ' + turnLog.length);
+  check('回话后按钮恢复可点', document.querySelector('.choice-btn').disabled === false);
+
+  console.log('== 10. 换节先停旧录音，结尾复用同一个播放器');
+  const pausesBefore = pauseCalls;
+  document.querySelector('.choice-btn').click(); // B02 -> B03
+  await sleep(300);
+  check('换节时先停掉了上一节的录音', pauseCalls > pausesBefore, 'pause calls: ' + pauseCalls);
+  for (let i = 0; i < 5; i++) {
+    document.querySelector('.choice-btn').click(); // B03 -> B08 结尾
+    await sleep(300);
+  }
+  check('到达结尾画面', !document.getElementById('screen-end').classList.contains('hidden'));
+  await sleep(300);
+  check('结尾没有 new 第二个 Audio 播放器', audioConstructed === 0, 'constructed: ' + audioConstructed);
+  check(
+    '结尾音频走同一个 audio 元素',
+    document.getElementById('audio-player').src === 'blob:fake-audio',
+    'src: ' + document.getElementById('audio-player').src
+  );
 
   console.log('');
   if (failures === 0) console.log('ALL CHECKS PASSED');

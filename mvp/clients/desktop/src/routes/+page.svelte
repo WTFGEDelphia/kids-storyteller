@@ -209,8 +209,13 @@
 
 	async function doPostTurn(choiceId, choiceText, childText) {
 		if (!sessionId) return;
+		// 提交锁：倒计时自动提交与点选/语音几乎同时到达时，只发第一轮，
+		// 第二轮直接丢弃，不会把故事多推一节。turnLoading 兼作这把锁。
+		if (turnLoading) return;
 		clearAutoplayTimer(); // 新一轮开始：上一轮的自动推进倒计时作废
-		currentChoices = [];
+		// 选项留在界面上但置灰（disabled={turnLoading}）：等模型回话的
+		// 几秒里，孩子点按能看到按钮是“等一下”的状态，而不是按钮突然
+		// 消失、以为按键坏了；置灰的按钮点按无效，也不会重复提交。
 		turnLoading = true;
 		try {
 			const data = await postTurn(sessionId, choiceId, choiceText, childText);
@@ -230,6 +235,8 @@
 	}
 
 	function renderTurn(data) {
+		// 先停掉上一节的录音，再换文字/音频（见 stopCurrentAudio）。
+		stopCurrentAudio();
 		turnLoading = false;
 		currentBeatId = data.beat_id || currentBeatId;
 		currentChoices = Array.isArray(data.choices) ? data.choices : [];
@@ -261,8 +268,12 @@
 		if (data.audio_url) {
 			fetchAudioObjectUrl(data.audio_url)
 				.then((url) => {
-					const audio = new Audio(url);
-					audio.play().catch(() => {
+					// 结尾复用同一个 audio 播放器，不再 new 一个：
+					// 两个播放器会互相盖着放，结尾文字和上一节的录音会重叠。
+					if (!audioEl) return;
+					audioEl.src = url;
+					audioEl.load();
+					audioEl.play().catch(() => {
 						/* 浏览器拦截自动播放时忽略，结尾无播放按钮 */
 					});
 				})
@@ -273,6 +284,12 @@
 	}
 
 	// ============ 音频（带 Bearer 取 blob 再播放，绝不把 token 放 URL） ============
+	// 换节前先停掉正在放的录音：新节文字是立刻换的，新录音要下载完才能播，
+	// 不停旧的，旧录音会盖在新文字上继续放。已暂停时 pause() 是空操作。
+	function stopCurrentAudio() {
+		if (audioEl) audioEl.pause();
+	}
+
 	async function setupAudio(audioUrl) {
 		if (!audioEl) return;
 		audioEnded = false;
@@ -452,10 +469,14 @@
 				const choice = currentChoices.find((c) => c.id === data.matched_choice_id);
 				callStatus = '你说的是：“' + transcript + '”，正在讲下一节……';
 				await doPostTurn(data.matched_choice_id, choice ? choice.label : transcript);
+				// 若本轮已被提交锁丢弃（上一轮还在等回话），把说话按钮恢复可用，
+				// 否则麦克风按钮会一直灰着，看起来像坏了。
+				talkDisabled = false;
 			} else if (transcript) {
 				// 没命中选项：自由说话——服务端在本节内回一句，不推进故事。
 				callStatus = '你说的是：“' + transcript + '”，小雅姐姐想一想……';
 				await doPostTurn(null, null, transcript);
+				talkDisabled = false;
 			} else {
 				// 没听清：不调模型，不推进，只提示再说一遍；录音续上。
 				callStatus = '没听清，再说一遍。';
@@ -604,6 +625,7 @@
 			callDiscard = true;
 			stopCallRecording();
 		}
+		if (audioEl) audioEl.pause(); // 回到开始画面：结尾录音（同一个播放器）也停掉
 		sessionId = null;
 		storeSessionId('');
 		refreshStoredSession();
@@ -628,6 +650,10 @@
 		<h1>🐯 武松打虎</h1>
 		<p class="subtitle">儿童 AI 讲故事 · 《水浒传》景阳冈</p>
 	</header>
+
+	<!-- 全局唯一的 audio 播放器：放在三个画面之外常驻，讲故事和结尾共用
+	     同一个实例；画面切换不会销毁它，结尾不再 new Audio()。 -->
+	<audio bind:this={audioEl} preload="auto" onended={onAudioEnded} onpause={onAudioPaused}></audio>
 
 	{#if showServerError}
 		<div class="error-box" role="alert">
@@ -776,12 +802,6 @@
 				<button class="btn btn-audio" type="button" disabled={playDisabled} onclick={togglePlay}>
 					{playLabel}
 				</button>
-				<audio
-					bind:this={audioEl}
-					preload="auto"
-					onended={onAudioEnded}
-					onpause={onAudioPaused}
-				></audio>
 				<span class="audio-state">{audioState}</span>
 			</div>
 
@@ -830,6 +850,7 @@
 						type="button"
 						class="btn choice-btn"
 						data-choice-id={choice.id}
+						disabled={turnLoading}
 						onclick={() => doPostTurn(choice.id, choice.label)}
 					>
 						{idx + 1}. {choice.label}
