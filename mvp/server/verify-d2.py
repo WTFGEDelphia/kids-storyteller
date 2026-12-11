@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""D2 verification v2: call-mode simulation against the local server.
-Beat model: the session's current beat is set by the previous turn's
-next_beat_id; each POST /turns plays THAT beat. So the first turn IS B01.
-- Turn 1 (B01): c19.wav matches 'bottle' -> postTurn(bottle) -> B02.
+"""D2 verification v3: call-mode simulation against the local server.
+Beat model (Slice E讲问对齐, 2026-12-11): a turn's narration and its
+choices belong to the SAME beat. A choice turn advances first, then
+narrates the next beat (beat_id == next_beat_id == narrated beat).
+start / continue / empty turns and free speech do NOT advance (the
+narrated beat is the current beat). The first turn IS the B01 start turn.
+- Turn 0 (start): B01 narration + B01 choices, no advance.
+- Turn 1 (B01): c19.wav matches 'bottle' -> postTurn(bottle) -> narrates B02.
 - Turn 2 (B02): r01 transcript as free speech -> stays B02, TTS audio.
 - Turn 3 (B02): clean '武松喝了几碗酒' free speech -> answers 十八碗 +
   server-enforced alcohol explanation, stays B02.
-- Turn 4 (B02): choice 不能喝 -> B03.
+- Turn 4 (B02): choice 不能喝 -> narrates B03.
 - Turn 5 (B03): o03 '我想吃冰淇淋' free speech -> stays B03, steers back.
-- Turn 6 (B03): choice -> B04.
-- Turn 7 (B04): empty child_text -> normal turn -> B05.
-- Turn 8 (B05): '老虎会不会吃掉武松？' free speech -> stays B05, no spoiler.
-- Turns 9-11: choices B05->B06->B07->B08, then B08 -> is_end, scripted.
+- Turn 6 (B03): choice -> narrates B04.
+- Turn 7 (B04): empty child_text -> re-narrates B04, no advance.
+- Turn 8 (B04): choice -> narrates B05.
+- Turn 9 (B05): '老虎会不会吃掉武松？' free speech -> stays B05, no spoiler.
+- Turns 10-12: choices B05->B06, B06->B07, B07->B08 (scripted, is_end).
 Usage: TOKEN=$(head -1 mvp/server/data/dev-token.txt) python3 mvp/server/verify-d2.py
 Never prints the token.
 """
@@ -97,16 +102,24 @@ s = api("POST", "/api/sessions", {"age_band": "3-4"})
 sid = s["session_id"]
 print("session", sid[:8])
 
-# Turn 1 (B01): c19 matches the bottle choice -> this IS the B01 turn.
+# Turn 0 (start): narrates B01, returns B01's choices, does NOT advance.
+t = api("POST", "/api/sessions/%s/turns" % sid,
+        {"choice_id": "start", "choice_text": ""})
+print("  B01 start reply:", repr(t.get("text"))[:80])
+check("start turn narrates B01 without advancing", t.get("beat_id") == "B01" and t.get("next_beat_id") == "B01", (t.get("beat_id"), t.get("next_beat_id")))
+check("start turn returns B01 choices", len(t.get("choices", [])) == 2 and any("水壶" in c["label"] for c in t["choices"]), t.get("choices"))
+check("start turn has TTS audio", t.get("tts_audio") is True, t.get("audio_url"))
+
+# Turn 1 (B01): c19 matches the bottle choice -> narrates B02.
 r = stt_clip(clip("c19.wav"), "B01")
 print("c19 stt:", r.get("transcript_simplified"), "matched:", r.get("matched_choice_id"))
 check("c19 matches a B01 choice", bool(r.get("matched_choice_id")) and not r.get("fallback"), r)
-# Need B01's choices: fetch them from a fresh start turn is wasteful; the
-# matched choice text comes from /api/stt itself.
+# The matched choice text comes from /api/stt itself.
 t = api("POST", "/api/sessions/%s/turns" % sid,
         {"choice_id": r["matched_choice_id"], "choice_text": r.get("matched_choice_text", "")})
-print("  B01 reply:", repr(t.get("text"))[:80])
-check("B01 matched choice turn is B01 -> B02", t.get("beat_id") == "B01" and t.get("next_beat_id") == "B02", (t.get("beat_id"), t.get("next_beat_id")))
+print("  B02 reply:", repr(t.get("text"))[:80])
+check("B01 choice advances and narrates B02", t.get("beat_id") == "B02" and t.get("next_beat_id") == "B02", (t.get("beat_id"), t.get("next_beat_id")))
+check("B02 reply carries B02 choices", any("喝" in c["label"] for c in t.get("choices", [])), t.get("choices"))
 check("B01 matched reply has TTS audio", t.get("tts_audio") is True, t.get("audio_url"))
 
 # Turn 2 (B02): r01 transcript as free speech (what the client would send).
@@ -133,12 +146,12 @@ check("B02 reply answers 18 bowls", "十八" in (t.get("text") or ""), t.get("te
 check("B02 reply has alcohol explanation", "小朋友不能喝酒" in (t.get("text") or ""), t.get("text"))
 check("B02 clean reply <=3 sentences", sentences(t.get("text") or "") <= 3, sentences(t.get("text") or ""))
 
-# Turn 4 (B02): choice advances to B03.
+# Turn 4 (B02): choice advances and narrates B03.
 no = next((c for c in t["choices"] if "不能喝" in c["label"]), None)
 t = api("POST", "/api/sessions/%s/turns" % sid,
         {"choice_id": no["id"] if no else t["choices"][0]["id"],
          "choice_text": no["label"] if no else t["choices"][0]["label"]})
-check("B02 choice advances to B03", t.get("beat_id") == "B02" and t.get("next_beat_id") == "B03", (t.get("beat_id"), t.get("next_beat_id")))
+check("B02 choice advances and narrates B03", t.get("beat_id") == "B03" and t.get("next_beat_id") == "B03", (t.get("beat_id"), t.get("next_beat_id")))
 
 # Turn 5 (B03): off-topic free speech.
 r = stt_clip(clip("o03.wav"), "B03")
@@ -154,16 +167,21 @@ check("B03 off-topic reply has TTS audio", t.get("tts_audio") is True, t.get("au
 c, heard = audio_cer(t, "B03 off-topic audio")
 check("B03 off-topic audio matches reply text", c < 0.5, "cer=%.3f" % c)
 
-# Turn 6 (B03): choice advances to B04.
+# Turn 6 (B03): choice advances and narrates B04.
 t = api("POST", "/api/sessions/%s/turns" % sid,
         {"choice_id": t["choices"][0]["id"], "choice_text": t["choices"][0]["label"]})
-check("B03 choice advances to B04", t.get("beat_id") == "B03" and t.get("next_beat_id") == "B04", (t.get("beat_id"), t.get("next_beat_id")))
+check("B03 choice advances and narrates B04", t.get("beat_id") == "B04" and t.get("next_beat_id") == "B04", (t.get("beat_id"), t.get("next_beat_id")))
 
-# Turn 7 (B04): empty child_text is a normal turn.
+# Turn 7 (B04): empty child_text is a normal turn: re-narrates B04, no advance.
 t = api("POST", "/api/sessions/%s/turns" % sid, {"child_text": "   "})
-check("empty child_text is a normal turn", t.get("free_speech") is not True and t.get("beat_id") == "B04" and t.get("next_beat_id") == "B05", (t.get("free_speech"), t.get("beat_id"), t.get("next_beat_id")))
+check("empty child_text re-narrates current beat without advancing", t.get("free_speech") is not True and t.get("beat_id") == "B04" and t.get("next_beat_id") == "B04", (t.get("free_speech"), t.get("beat_id"), t.get("next_beat_id")))
 
-# Turn 8 (B05): spoiler guard.
+# Turn 8 (B04): choice advances and narrates B05.
+t = api("POST", "/api/sessions/%s/turns" % sid,
+        {"choice_id": t["choices"][0]["id"], "choice_text": t["choices"][0]["label"]})
+check("B04 choice advances and narrates B05", t.get("beat_id") == "B05" and t.get("next_beat_id") == "B05", (t.get("beat_id"), t.get("next_beat_id")))
+
+# Turn 9 (B05): spoiler guard.
 t = api("POST", "/api/sessions/%s/turns" % sid, {"child_text": "老虎会不会吃掉武松？"})
 print("  B05 spoiler reply:", repr(t.get("text")))
 check("B05 free speech stays on B05", t.get("beat_id") == "B05" and t.get("next_beat_id") == "B05", (t.get("beat_id"), t.get("next_beat_id")))
@@ -173,13 +191,11 @@ check("B05 free-speech reply has TTS audio", t.get("tts_audio") is True, t.get("
 c, heard = audio_cer(t, "B05 spoiler audio")
 check("B05 spoiler audio matches reply text", c < 0.5, "cer=%.3f" % c)
 
-# Turns 9-11: choices B05->B06->B07->B08, then B08 ends.
-for expect_beat, expect_next in [("B05", "B06"), ("B06", "B07"), ("B07", "B08")]:
+# Turns 10-12: choices B05->B06, B06->B07, B07->B08 (scripted, is_end).
+for expect_beat in ["B06", "B07", "B08"]:
     t = api("POST", "/api/sessions/%s/turns" % sid,
             {"choice_id": t["choices"][0]["id"], "choice_text": t["choices"][0]["label"]})
-    check("choice %s -> %s" % (expect_beat, expect_next), t.get("beat_id") == expect_beat and t.get("next_beat_id") == expect_next, (t.get("beat_id"), t.get("next_beat_id")))
-t = api("POST", "/api/sessions/%s/turns" % sid,
-        {"choice_id": t["choices"][0]["id"], "choice_text": t["choices"][0]["label"]})
+    check("choice narrates %s" % expect_beat, t.get("beat_id") == expect_beat and t.get("next_beat_id") == (None if expect_beat == "B08" else expect_beat), (t.get("beat_id"), t.get("next_beat_id")))
 check("B08 ends the story", t.get("beat_id") == "B08" and t.get("is_end") is True and t.get("free_speech") is not True, (t.get("beat_id"), t.get("is_end"), t.get("free_speech")))
 check("B08 closing is scripted", t.get("scripted") is True, t.get("scripted"))
 

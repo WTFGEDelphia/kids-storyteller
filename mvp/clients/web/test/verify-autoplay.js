@@ -5,7 +5,8 @@
 // (3) 点选取消倒计时；(4) 自动播暂停开关有效；(5) 按住说话取消倒计时，
 // 命中选项推进、自由说话不推进且之后恢复自动播；(6) 等模型回话时选项
 // 留着但置灰，重复点按不重复提交；(7) 换节先停旧录音，结尾复用同一个
-// audio 播放器（不 new 第二个 Audio）。
+// audio 播放器（不 new 第二个 Audio）；(8) 讲问对齐：每轮的选项属于当
+// 前节拍（Slice E），beat_id == next_beat_id（结尾除外）。
 const fs = require('fs');
 const path = require('path');
 const { JSDOM } = require('jsdom');
@@ -15,12 +16,21 @@ const html = fs.readFileSync(path.join(WEB_DIR, 'index.html'), 'utf8');
 const appJs = fs.readFileSync(path.join(WEB_DIR, 'app.js'), 'utf8');
 
 const BEATS = ['B01', 'B02', 'B03', 'B04', 'B05', 'B06', 'B07', 'B08'];
-const CHOICES = [
-  { id: 'c1', label: '带水壶' },
-  { id: 'c2', label: '带馒头' },
+// 每节的第一选项（与 world.json 一致），用于断言讲问对齐；id 保持 c1/c2。
+const CHOICES_BY_BEAT = [
+  [{ id: 'c1', label: '带水壶' }, { id: 'c2', label: '带馒头' }],
+  [{ id: 'c1', label: '不能喝' }, { id: 'c2', label: '能喝' }],
+  [{ id: 'c1', label: '听店家的话，等天亮' }, { id: 'c2', label: '现在就上山' }],
+  [{ id: 'c1', label: '学风声：呼——呼——' }, { id: 'c2', label: '学老虎叫：嗷呜——' }],
+  [{ id: 'c1', label: '躲到大石头后面' }, { id: 'c2', label: '大声喊大人' }],
+  [{ id: 'c1', label: '被武松打趴下了' }, { id: 'c2', label: '它害怕了' }],
+  [{ id: 'c1', label: '告诉大家山上有老虎' }, { id: 'c2', label: '回家吃饭' }],
+  [{ id: 'c1', label: '再讲一遍' }, { id: 'c2', label: '明天再讲' }],
 ];
+const CHOICES = CHOICES_BY_BEAT[0];
 
 let turnLog = []; // {choice_id, child_text}
+let lastTurnResponse = null;
 let sttMode = 'match'; // 'match' | 'free' | 'empty'
 let beatIdx = 0;
 let delayTurns = false; // 打开时轮次响应挂起，等 releaseTurns() 才回包（模拟等模型回话）
@@ -35,25 +45,27 @@ function turnResponse(body) {
       next_beat_id: BEATS[beatIdx],
       text: '好问题呀，小雅姐姐来告诉你。',
       audio_url: '/api/audio/tts/free-' + beatIdx + '.wav',
-      choices: CHOICES,
+      choices: CHOICES_BY_BEAT[beatIdx],
       is_end: false,
       fallback: false,
       free_speech: true,
     };
   }
   if (body.choice_id === 'start' || body.choice_id === 'continue') {
+    // Slice E：start/continue 只讲当前节、不推进，返回本节选项。
     beatIdx = 0;
   } else {
+    // Slice E：选项轮次先推进再讲，讲述与选项属于同一节。
     beatIdx = Math.min(beatIdx + 1, BEATS.length - 1);
   }
   const isEnd = BEATS[beatIdx] === 'B08' && body.choice_id !== 'start' && body.choice_id !== 'continue';
   return {
     session_id: 'test-session',
     beat_id: BEATS[beatIdx],
-    next_beat_id: isEnd ? null : BEATS[Math.min(beatIdx + 1, 7)],
+    next_beat_id: isEnd ? null : BEATS[beatIdx],
     text: isEnd ? '故事讲完啦，武松勇敢又机灵。' : '这是第 ' + (beatIdx + 1) + ' 节的讲述。',
     audio_url: '/api/audio/tts/beat-' + beatIdx + '.wav',
-    choices: isEnd ? [] : CHOICES,
+    choices: isEnd ? [] : CHOICES_BY_BEAT[beatIdx],
     is_end: isEnd,
     fallback: false,
     free_speech: false,
@@ -74,6 +86,7 @@ function mockFetch(url, options) {
     const body = JSON.parse(options.body);
     turnLog.push({ choice_id: body.choice_id || null, child_text: body.child_text || null });
     const res = turnResponse(body);
+    lastTurnResponse = res;
     if (delayTurns) {
       return new Promise((resolve) => {
         releaseTurns = () =>
@@ -311,6 +324,22 @@ async function main() {
     document.getElementById('audio-player').src === 'blob:fake-audio',
     'src: ' + document.getElementById('audio-player').src
   );
+
+  console.log('== 11. 讲问对齐：每轮选项属于当前节拍');
+  document.getElementById('again-btn').click();
+  await sleep(100);
+  document.getElementById('start-btn').click();
+  await sleep(300);
+  const firstLabels = ['带水壶', '不能喝', '听店家的话，等天亮', '学风声：呼——呼——', '躲到大石头后面', '被武松打趴下了', '告诉大家山上有老虎'];
+  for (let i = 0; i < firstLabels.length; i++) {
+    const shown = document.querySelector('.choice-btn').textContent;
+    check('第 ' + (i + 1) + ' 节首选项是“' + firstLabels[i] + '”', shown.includes(firstLabels[i]), 'shown: ' + shown);
+    check('第 ' + (i + 1) + ' 节 beat_id == next_beat_id', lastTurnResponse && lastTurnResponse.beat_id === lastTurnResponse.next_beat_id,
+      JSON.stringify(lastTurnResponse));
+    document.querySelector('.choice-btn').click();
+    await sleep(300);
+  }
+  check('点选走完到结尾画面', !document.getElementById('screen-end').classList.contains('hidden'));
 
   console.log('');
   if (failures === 0) console.log('ALL CHECKS PASSED');
