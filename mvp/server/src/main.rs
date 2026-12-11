@@ -428,6 +428,39 @@ beat.choices
 .map(|c| c.text.clone())
 })
 });
+
+// Slice E 讲问对齐 (2026-12-11): a turn's narration and its choices must
+// belong to the SAME beat. Before this fix the server narrated the current
+// beat but returned the NEXT beat's choices, so every question was asked
+// one beat before its scene was told (B01 text + B02 question).
+// Now a real choice answers the current beat's question: advance first,
+// narrate the NEXT beat and return ITS choices. start / continue / empty /
+// unknown-id turns (and free speech) do NOT advance: they narrate the
+// current beat and return ITS choices. `next_beat_id` in the response is
+// the session's current beat after the turn (== narrated beat, None only
+// at the B08 end), the same observable invariant as before.
+let choice_matched = req.choice_id.as_ref().map_or(false, |cid| {
+beat.choices
+.for_age_band(&age_band)
+.iter()
+.any(|c| &c.id == cid)
+});
+let advancing = !free_speech && choice_matched;
+let narrated_beat: crate::world::Beat = if advancing {
+match beat
+.next_beat_id
+.as_ref()
+.and_then(|id| state.world.beat(id))
+{
+Some(nb) => nb.clone(),
+// Defensive: no next beat but the session is not finished (cannot
+// happen — B08 ends the session). Stay on the current beat.
+None => beat.clone(),
+}
+} else {
+beat.clone()
+};
+let narrated_id = narrated_beat.id.clone();
 // Clone what the model call needs, then drop the lock while awaiting.
 let chat_history: Vec<(String, String)> = session.chat_history.clone();
 drop(sessions);
@@ -438,11 +471,11 @@ let mut intercepted = false;
 let mut scripted = false;
 
 let text: String;
-if beat.scripted_closing || beat.id == "B08" {
+if narrated_beat.scripted_closing || narrated_beat.id == "B08" {
 // Rule fix 2: B08 closing is fixed scripted text, NO model call.
 scripted = true;
 text = state.world.scripted_closing().to_string();
-info!(session_id = %session_id, beat_id = %beat_id, "B08 scripted closing, no model call");
+info!(session_id = %session_id, beat_id = %narrated_id, "B08 scripted closing, no model call");
 } else {
 let (system, user) = if free_speech {
 // Slice D2: answer the child's own words inside this beat; the
@@ -453,7 +486,7 @@ format!("孩子（{}岁档）说：{}", age_band, child_text),
 )
 } else {
 let system =
-system_prompt_for_beat(&state.world, &beat, &age_band, choice_label.as_deref());
+system_prompt_for_beat(&state.world, &narrated_beat, &age_band, choice_label.as_deref());
 let user = match &choice_label {
 Some(t) => format!("孩子（{}岁档）说：{}", age_band, t),
 None => format!("孩子（{}岁档）想继续听故事。", age_band),
@@ -483,10 +516,10 @@ attempts = 2;
 generated = Some(rt);
 }
 Ok(_) => {
-warn!(session_id = %session_id, beat_id = %beat_id, "retry returned empty content; keeping first attempt");
+warn!(session_id = %session_id, beat_id = %narrated_id, "retry returned empty content; keeping first attempt");
 }
 Err(e) => {
-warn!(session_id = %session_id, beat_id = %beat_id, "retry failed ({}); keeping first attempt", e);
+warn!(session_id = %session_id, beat_id = %narrated_id, "retry failed ({}); keeping first attempt", e);
 }
 }
 }
@@ -497,30 +530,30 @@ None => {
 // Qwen error / timeout / empty content -> world-file fallback.
 fallback = true;
 let e = call_error.unwrap_or_else(|| "unknown Qwen error".to_string());
-warn!(session_id = %session_id, beat_id = %beat_id, "Qwen call failed ({}); using world-file fallback narration", e);
-beat.narration_text.clone()
+warn!(session_id = %session_id, beat_id = %narrated_id, "Qwen call failed ({}); using world-file fallback narration", e);
+narrated_beat.narration_text.clone()
 }
 };
 // Rule fix 1b + 3: hard-trim to 3 sentences, alcohol explanation.
 let (mut fixed, trim_fired, alcohol_fired) =
 rules::apply_rules(&raw, &canonical_alcohol);
 if trim_fired || alcohol_fired {
-info!(session_id = %session_id, beat_id = %beat_id, attempts = attempts, trim = trim_fired, alcohol_rule = alcohol_fired, "rule fixes applied");
+info!(session_id = %session_id, beat_id = %narrated_id, attempts = attempts, trim = trim_fired, alcohol_rule = alcohol_fired, "rule fixes applied");
 }
 // Banned-term interception: replace the whole turn with the safe
 // world-file narration and log it. No banned term in the response.
 if let Some(term) = rules::find_banned_term(&fixed, &state.world.banned_terms) {
-warn!(session_id = %session_id, beat_id = %beat_id, term = term, "BANNED TERM intercepted; replacing turn with safe fallback narration");
+warn!(session_id = %session_id, beat_id = %narrated_id, term = term, "BANNED TERM intercepted; replacing turn with safe fallback narration");
 intercepted = true;
 let (safe, _, _) =
-rules::apply_rules(&beat.narration_text, &canonical_alcohol);
+rules::apply_rules(&narrated_beat.narration_text, &canonical_alcohol);
 fixed = safe;
 }
 if fixed.trim().is_empty() {
 // Last resort: never return an empty text.
 fallback = true;
 let (safe, _, _) =
-rules::apply_rules(&beat.narration_text, &canonical_alcohol);
+rules::apply_rules(&narrated_beat.narration_text, &canonical_alcohol);
 fixed = safe;
 }
 text = fixed;
@@ -528,42 +561,23 @@ text = fixed;
 
 // Advance along the fixed main line B01..B08; choices do not branch.
 // Slice D2: a free-speech reply does NOT advance — same beat, same
-// choices, so the child can still pick one to move on.
-let (next_beat_id, is_end) = if free_speech {
-(Some(beat_id.clone()), false)
+// choices, so the child can still pick one to move on. Slice E: the
+// returned choices always belong to the narrated beat (see above), so
+// free speech and start/continue turns keep the current beat's choices
+// and a choice turn returns the next beat's choices. is_end is true
+// only when the narrated beat is the B08 scripted closing.
+let is_end = !free_speech && narrated_beat.next_beat_id.is_none();
+let next_beat_id = if is_end {
+None
 } else {
-let nb = beat.next_beat_id.clone();
-let end = nb.is_none();
-(nb, end)
+Some(narrated_id.clone())
 };
-let choices: Vec<ChoiceOut> = if free_speech {
-// Same beat's choices again (the reply steers back to them).
-beat.choices
+let choices: Vec<ChoiceOut> = narrated_beat
+.choices
 .for_age_band(&age_band)
 .iter()
 .map(|c| ChoiceOut { id: c.id.clone(), label: c.text.clone() })
-.collect()
-} else if is_end {
-// B08: no next beat — offer the beat's own closing choices
-// (再讲一遍 / 明天再讲) so the client can offer a replay.
-beat.choices
-.for_age_band(&age_band)
-.iter()
-.map(|c| ChoiceOut { id: c.id.clone(), label: c.text.clone()})
-.collect()
-} else {
-state
-.world
-.beat(next_beat_id.as_ref().unwrap())
-.map(|nb| {
-nb.choices
-.for_age_band(&age_band)
-.iter()
-.map(|c| ChoiceOut { id: c.id.clone(), label: c.text.clone()})
-.collect()
-})
-.unwrap_or_default()
-};
+.collect();
 
 let wall_ms = started.elapsed().as_millis() as i64;
 
@@ -588,7 +602,7 @@ match db::commit_turn(
 &state.db,
 &session_id,
 session.row_version,
-&beat_id,
+&narrated_id,
 &text,
 &choices_json,
 fallback,
@@ -602,14 +616,14 @@ Ok(true) => {
 session.row_version += 1;
 }
 Ok(false) => {
-warn!(session_id = %session_id, beat_id = %beat_id, "optimistic row_version conflict; turn not committed");
+warn!(session_id = %session_id, beat_id = %narrated_id, "optimistic row_version conflict; turn not committed");
 return err(
 StatusCode::CONFLICT,
 "session was modified concurrently; retry the turn",
 );
 }
 Err(e) => {
-warn!(session_id = %session_id, beat_id = %beat_id, "failed to persist turn: {}", e);
+warn!(session_id = %session_id, beat_id = %narrated_id, "failed to persist turn: {}", e);
 return err(StatusCode::INTERNAL_SERVER_ERROR, "failed to persist turn");
 }
 }
@@ -642,10 +656,10 @@ drop(sessions);
 // Synthesis failure falls back to the static beat audio; the turn
 // already committed above, so TTS can never break it.
 let tts_started = Instant::now();
-let tts_key = tts::cache_key(&version, &beat_id, &text);
+let tts_key = tts::cache_key(&version, &narrated_id, &text);
 let tts_file = tts::cache_path(&state.tts_cache_dir, &tts_key);
 let (audio_url, tts_audio) = if tts_file.exists() {
-info!(session_id = %session_id, beat_id = %beat_id, "tts cache hit");
+info!(session_id = %session_id, beat_id = %narrated_id, "tts cache hit");
 (format!("/api/audio/tts/{}.wav", tts_key), true)
 } else {
 match tokio::time::timeout(
@@ -664,25 +678,25 @@ Err(_) => false,
 if written {
 (format!("/api/audio/tts/{}.wav", tts_key), true)
 } else {
-warn!(session_id = %session_id, beat_id = %beat_id, "tts cache write failed; static audio fallback");
+warn!(session_id = %session_id, beat_id = %narrated_id, "tts cache write failed; static audio fallback");
 let _ = tokio::fs::remove_file(&tmp).await;
-(format!("/api/audio/{}.wav", beat_id), false)
+(format!("/api/audio/{}.wav", narrated_id), false)
 }
 }
 Ok(Err(e)) => {
-warn!(session_id = %session_id, beat_id = %beat_id, "tts synthesis failed ({}); static audio fallback", e);
-(format!("/api/audio/{}.wav", beat_id), false)
+warn!(session_id = %session_id, beat_id = %narrated_id, "tts synthesis failed ({}); static audio fallback", e);
+(format!("/api/audio/{}.wav", narrated_id), false)
 }
 Err(_) => {
-warn!(session_id = %session_id, beat_id = %beat_id, "tts synthesis timed out (10s); static audio fallback");
-(format!("/api/audio/{}.wav", beat_id), false)
+warn!(session_id = %session_id, beat_id = %narrated_id, "tts synthesis timed out (10s); static audio fallback");
+(format!("/api/audio/{}.wav", narrated_id), false)
 }
 }
 };
 let tts_ms = tts_started.elapsed().as_millis() as i64;
 
 info!(
-session_id = %session_id, beat_id = %beat_id,
+session_id = %session_id, beat_id = %narrated_id,
 next_beat_id =?next_beat_id, wall_ms = wall_ms,
 tts_ms = tts_ms, tts_audio = tts_audio,
 free_speech = free_speech,
@@ -692,7 +706,7 @@ sentences = rules::sentence_count(&text),
 );
 Json(TurnResp {
 session_id: session_id.clone(),
-beat_id: beat_id.clone(),
+beat_id: narrated_id.clone(),
 next_beat_id,
 text,
 audio_url,
