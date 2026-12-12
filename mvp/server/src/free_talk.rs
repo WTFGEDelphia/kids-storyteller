@@ -173,9 +173,19 @@ pub fn apply_outcome(state: &mut FreeState, outcome: &Progress) {
         }
         Progress::Skip | Progress::Spoiler => {
             // No progress is recorded; the reply is regenerated or
-            // replaced with the current-beat world narration instead.
+            // replaced with the next-beat world narration instead.
         }
     }
+}
+
+/// Whether a continue turn must force-advance to the next beat: the
+/// story has already stayed on this beat twice. The streak counts every
+/// Stay, free-speech answers included, so two questions about B01 plus
+/// a "继续讲" click also force the next continue turn forward. Free
+/// speech itself never forces: a child can keep asking about the
+/// current beat for as long as they like.
+pub fn should_force_advance(state: &FreeState, free_speech: bool) -> bool {
+    !free_speech && state.same_beat_streak >= 2
 }
 
 #[cfg(test)]
@@ -280,6 +290,24 @@ mod tests {
         assert_eq!(covered_upto("B04"), vec!["B01", "B02", "B03", "B04"]);
         assert_eq!(covered_upto("B08").len(), 8);
         assert_eq!(covered_upto("B99"), vec!["B01"]);
+    }
+
+    #[test]
+    fn force_advance_after_two_stays() {
+        let mut st = state_at("B01", &["B01"]);
+        st.same_beat_streak = 1;
+        assert!(!should_force_advance(&st, false));
+        st.same_beat_streak = 2;
+        assert!(should_force_advance(&st, false));
+        st.same_beat_streak = 3;
+        assert!(should_force_advance(&st, false));
+    }
+
+    #[test]
+    fn no_force_advance_for_free_speech() {
+        let mut st = state_at("B01", &["B01"]);
+        st.same_beat_streak = 5;
+        assert!(!should_force_advance(&st, true));
     }
 
     #[test]
