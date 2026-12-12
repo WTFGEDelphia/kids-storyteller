@@ -3,8 +3,12 @@
 //! - Config from env only: QWEN_BASE_URL, QWEN_MODEL, QWEN_API_KEY
 //!   (never hardcoded, never logged).
 //! - Params (validated 2026-12-09, tuning + rulefix runs):
-//!   temperature 0.7, top_p 0.8, top_k 20, max_tokens 800, thinking ON
-//!   (Strata default; NO reasoning_effort / thinking parameter is sent).
+//!   temperature 0.7, top_p 0.8, top_k 20. Thinking was ON per fei's
+//!   2026-12-09 decision when generation was fast; on seppia (decode
+//!   ~20-44 tok/s measured 2026-12-12) thinking made a 3-sentence turn
+//!   take 18-27s, so fei approved turning it OFF for storytelling
+//!   2026-12-12. Env QWEN_ENABLE_THINKING=1 re-enables it;
+//!   QWEN_MAX_TOKENS overrides the 400-token cap.
 //! - Qwen is reached via the Tailscale tunnel proxy: env TUNNEL_PROXY if
 //!   set, otherwise derived from HTTPS_PROXY by replacing port 3128 -> 3130.
 //!   If no proxy env is present, the client tries direct.
@@ -26,6 +30,12 @@ pub struct QwenConfig {
     /// (env QWEN_DIAG_LOG, default "diagnostics.jsonl" in the server
     /// working directory); None disables file logging.
     pub diag_log: Option<String>,
+    /// Send chat_template_kwargs.enable_thinking (env
+    /// QWEN_ENABLE_THINKING=1/true; default false since 2026-12-12).
+    pub enable_thinking: bool,
+    /// Completion cap (env QWEN_MAX_TOKENS; default 400 — three
+    /// sentences need ~150 tokens, headroom included).
+    pub max_tokens: u32,
 }
 
 impl QwenConfig {
@@ -45,6 +55,15 @@ impl QwenConfig {
             Ok(p) => Some(p),
             Err(_) => Some("diagnostics.jsonl".to_string()),
         };
+        let enable_thinking = matches!(
+            std::env::var("QWEN_ENABLE_THINKING").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE")
+        );
+        let max_tokens = std::env::var("QWEN_MAX_TOKENS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|v| *v >= 64)
+            .unwrap_or(400);
         QwenConfig {
             base_url,
             model,
@@ -52,6 +71,8 @@ impl QwenConfig {
             proxy_url,
             proxy_log,
             diag_log,
+            enable_thinking,
+            max_tokens,
         }
     }
 
@@ -111,8 +132,12 @@ struct ChatRequest {
     top_p: f32,
     top_k: u32,
     max_tokens: u32,
-    // NOTE: no reasoning_effort / thinking parameter — thinking stays ON
-    // per fei's decision 2026-12-09 (Strata default is thinking on).
+    chat_template_kwargs: ChatTemplateKwargs,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatTemplateKwargs {
+    enable_thinking: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -216,11 +241,14 @@ impl QwenClient {
             temperature: 0.7,
             top_p: 0.8,
             top_k: 20,
-            // 2000, not 800: live run 2026-12-09 11:26 proved thinking can
-            // consume the whole 800-token budget (reasoning_tokens=800,
-            // finish_reason=length, empty content) on B02/B07. Content
-            // needs headroom above the longest observed reasoning (~800).
-            max_tokens: 2000,
+            // 400 by default (thinking off): three sentences fit with
+            // headroom, and a runaway reply cannot stall the turn.
+            // With QWEN_ENABLE_THINKING=1 raise QWEN_MAX_TOKENS too —
+            // thinking alone once consumed 800 tokens (2026-12-09).
+            max_tokens: self.config.max_tokens,
+            chat_template_kwargs: ChatTemplateKwargs {
+                enable_thinking: self.config.enable_thinking,
+            },
         };
         let url = format!("{}/chat/completions", self.config.base_url.trim_end_matches('/'));
         let resp = self
@@ -727,6 +755,8 @@ mod tests {
             proxy_url: None,
             proxy_log: "direct (test)".to_string(),
             diag_log: Some(diag_path.to_string_lossy().to_string()),
+            enable_thinking: false,
+            max_tokens: 400,
         };
         let client = QwenClient::new(config).unwrap();
         let err = client.chat("sys", &[], "hi").await.unwrap_err();

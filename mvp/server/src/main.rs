@@ -4,7 +4,7 @@
 //! One Qwen chat call per turn (B01–B07); B08 is a fixed scripted closing
 //! with no model call. Rule fixes from the validated Python run
 //! (validation/validate_wusong_golden_rulefix.py) are enforced here:
-//! retry-once + hard-trim to 3 sentences, alcohol explanation by rule,
+//! hard-trim to 3 sentences (no retry since 2026-12-12), alcohol rule,
 //! banned-term interception with safe fallback narration.
 //!
 //! Slice 3: sessions + turns persist in SQLite (`data/wusong.db`,
@@ -579,8 +579,11 @@ None => format!("孩子（{}岁档）想继续听故事。", age_band),
 };
 (system, user)
 };
-// Exactly ONE Qwen call per turn; a second call only if the first
-// attempt exceeds 3 sentences (retry-once rule).
+// Exactly ONE Qwen call per turn. The old retry-once rule (second
+// full generation when the reply exceeded 3 sentences) was removed
+// 2026-12-12: live logs showed attempts=2 + trim=true on nearly
+// every turn, i.e. the retry rarely fixed the length but doubled
+// the child's wait. Hard-trim below still enforces <=3 sentences.
 let mut attempts = 0;
 let mut generated: Option<String> = None;
 let mut call_error: Option<String> = None;
@@ -590,25 +593,6 @@ attempts = 1;
 generated = Some(t);
 }
 Err(e) => call_error = Some(e),
-}
-if let Some(t) = &generated {
-if rules::sentence_count(t) > 3 {
-// Rule fix 1a: retry once with explicit "最多三句".
-let retry_system = system.clone() + "
-";
-match state.qwen.chat(&retry_system, &chat_history, &user).await {
-Ok(rt) if!rt.trim().is_empty() => {
-attempts = 2;
-generated = Some(rt);
-}
-Ok(_) => {
-warn!(session_id = %session_id, beat_id = %narrated_id, "retry returned empty content; keeping first attempt");
-}
-Err(e) => {
-warn!(session_id = %session_id, beat_id = %narrated_id, "retry failed ({}); keeping first attempt", e);
-}
-}
-}
 }
 let raw = match generated {
 Some(t) => t,
@@ -1119,8 +1103,8 @@ covered_beats,
 .into_response()
 }
 
-/// One model call for a free turn, plus the retry-once rule when the first
-/// attempt exceeds 3 sentences (same mechanism as guided mode).
+/// One model call for a free turn. No sentence-count retry (removed
+/// 2026-12-12, same reason as guided mode); the caller hard-trims.
 /// Returns None when the model call fails entirely (caller falls back).
 async fn generate_free_reply(
 state: &SharedState,
@@ -1135,22 +1119,6 @@ generated = Some(t);
 }
 Err(e) => {
 warn!("free Qwen call failed: {}", e);
-}
-}
-if let Some(t) = &generated {
-if rules::sentence_count(t) > 3 {
-let retry_system = format!("{}\n", system);
-match state.qwen.chat(&retry_system, chat_history, user).await {
-Ok(rt) if !rt.trim().is_empty() => {
-generated = Some(rt);
-}
-Ok(_) => {
-warn!("free retry returned empty content; keeping first attempt");
-}
-Err(e) => {
-warn!("free retry failed ({}); keeping first attempt", e);
-}
-}
 }
 }
 generated
