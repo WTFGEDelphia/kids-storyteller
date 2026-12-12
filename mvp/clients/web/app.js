@@ -53,6 +53,8 @@ const SERVER_START_HINT = "cargo run（在 mvp/server/ 目录）";
 let sessionId = null;
 let ageBand = "3-4";
 let storyMode = "guided"; // "guided" 跟着故事走 | "free" 自由聊故事
+let storyVoice = "xiao-ya"; // 讲述音色 id，来自 GET /api/voices（默认 Piper 小雅）
+const VOICE_KEY = "wusong_voice";
 let currentBeatId = null;
 let currentChoices = []; // [{id, label}]
 let turnPending = false; // 轮次请求进行中：选项按钮置灰 + 提交锁，防重复提交
@@ -110,6 +112,9 @@ const els = {
   tokenStatus: $("token-status"),
   resumeBtn: $("resume-btn"),
   resumeHint: $("resume-hint"),
+  // 音色选择（2026-12-12）
+  voicePicker: $("voice-picker"),
+  voiceOptions: $("voice-options"),
 };
 
 // ============ 工具 ============
@@ -225,6 +230,7 @@ els.tokenSaveBtn.addEventListener("click", () => {
   els.tokenInput.value = "";
   refreshTokenUi();
   checkHealth();
+  loadVoices();
 });
 els.tokenClearBtn.addEventListener("click", () => {
   setToken("");
@@ -246,7 +252,7 @@ async function startStory() {
     const data = await apiFetch("/api/sessions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ age_band: ageBand, mode: storyMode }),
+      body: JSON.stringify({ age_band: ageBand, mode: storyMode, voice: storyVoice }),
     });
     sessionId = data.session_id;
     storeSessionId(sessionId);
@@ -299,6 +305,7 @@ async function resumeStory() {
     sessionId = info.session_id;
     ageBand = info.age_band || ageBand;
     storyMode = info.mode === "free" ? "free" : "guided";
+    if (info.voice) storyVoice = info.voice;
     currentBeatId = info.current_beat_id || "B01";
     els.resumeHint.textContent =
       "上次讲到第 " + beatNumber(currentBeatId) + " / " + TOTAL_BEATS + " 节，继续讲。";
@@ -829,6 +836,51 @@ els.againBtn.addEventListener("click", () => {
   checkHealth();
 });
 
+// ============ 音色选择（2026-12-12） ============
+// 服务器配了克隆音色（TTS_VOICES_FILE）时开始画面多一组音色按钮；
+// 只有 Piper 小雅一种、没令牌或拉取失败时整组隐藏，行为与以前一致。
+async function loadVoices() {
+  if (!getToken()) {
+    els.voicePicker.classList.add("hidden");
+    return;
+  }
+  try {
+    const data = await apiFetch("/api/voices");
+    const voices = (data && data.voices) || [];
+    if (voices.length <= 1) {
+      els.voicePicker.classList.add("hidden");
+      return;
+    }
+    let saved = "";
+    try { saved = localStorage.getItem(VOICE_KEY) || ""; } catch (e) { /* ignore */ }
+    if (voices.some((v) => v.id === saved)) storyVoice = saved;
+    else if (!voices.some((v) => v.id === storyVoice)) storyVoice = data.default || voices[0].id;
+    els.voiceOptions.innerHTML = "";
+    voices.forEach((v) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "voice-btn" + (v.id === storyVoice ? " selected" : "");
+      btn.dataset.voice = v.id;
+      btn.setAttribute("aria-pressed", v.id === storyVoice ? "true" : "false");
+      btn.textContent = "🎙 " + v.label;
+      btn.addEventListener("click", () => {
+        storyVoice = v.id;
+        try { localStorage.setItem(VOICE_KEY, v.id); } catch (e) { /* ignore */ }
+        els.voiceOptions.querySelectorAll(".voice-btn").forEach((b) => {
+          const on = b.dataset.voice === storyVoice;
+          b.classList.toggle("selected", on);
+          b.setAttribute("aria-pressed", on ? "true" : "false");
+        });
+      });
+      els.voiceOptions.appendChild(btn);
+    });
+    els.voicePicker.classList.remove("hidden");
+  } catch (e) {
+    els.voicePicker.classList.add("hidden");
+  }
+}
+
 // ============ 启动 ============
 refreshTokenUi();
 checkHealth();
+loadVoices();

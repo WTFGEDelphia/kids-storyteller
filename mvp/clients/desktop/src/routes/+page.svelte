@@ -17,6 +17,7 @@
 		getSession,
 		getStoredSessionId,
 		getToken,
+		listVoices,
 		postStt,
 		postTurn,
 		revokeAudioUrl,
@@ -30,6 +31,8 @@
 	let screen = $state('start'); // 'start' | 'story' | 'end'
 	let ageBand = $state('3-4');
 	let storyMode = $state('guided'); // 'guided' 跟着故事走 | 'free' 自由聊故事
+	let storyVoice = $state('xiao-ya'); // 讲述音色 id，来自 GET /api/voices
+	let voices = $state([]); // [{id, label}]，<=1 种时不显示音色选择
 	let sessionId = $state(null);
 	let currentBeatId = $state(null);
 	let currentChoices = $state([]); // [{id, label}]
@@ -139,7 +142,7 @@
 		startDisabled = true;
 		showServerError = false;
 		try {
-			const data = await createSession(ageBand, storyMode);
+			const data = await createSession(ageBand, storyMode, storyVoice);
 			sessionId = data.session_id;
 			storeSessionId(sessionId);
 			refreshStoredSession();
@@ -190,6 +193,7 @@
 			sessionId = info.session_id;
 			ageBand = info.age_band || ageBand;
 			storyMode = info.mode === 'free' ? 'free' : 'guided';
+			if (info.voice) storyVoice = info.voice;
 			currentBeatId = info.current_beat_id || 'B01';
 			resumeHint =
 				'上次讲到第 ' + beatNumber(currentBeatId) + ' / ' + TOTAL_BEATS + ' 节，继续讲。';
@@ -589,6 +593,7 @@
 		tokenInput = '';
 		refreshTokenUi();
 		doCheckHealth();
+		loadVoices();
 	}
 
 	function clearToken() {
@@ -639,11 +644,44 @@
 		doCheckHealth();
 	}
 
+	// 音色选择（2026-12-12）：服务器配了克隆音色时开始画面多一组按钮；
+	// 只有 Piper 小雅、没令牌或拉取失败时不显示，行为与以前一致。
+	async function loadVoices() {
+		if (!getToken()) {
+			voices = [];
+			return;
+		}
+		try {
+			const data = await listVoices();
+			voices = (data && data.voices) || [];
+			let saved = '';
+			try {
+				saved = localStorage.getItem('wusong_voice') || '';
+			} catch {
+				/* ignore */
+			}
+			if (voices.some((v) => v.id === saved)) storyVoice = saved;
+			else if (!voices.some((v) => v.id === storyVoice)) storyVoice = data.default || 'xiao-ya';
+		} catch {
+			voices = [];
+		}
+	}
+
+	function pickVoice(id) {
+		storyVoice = id;
+		try {
+			localStorage.setItem('wusong_voice', id);
+		} catch {
+			/* ignore */
+		}
+	}
+
 	onMount(() => {
 		refreshStoredSession();
 		refreshTokenUi();
 		refreshServerUi();
 		doCheckHealth();
+		loadVoices();
 	});
 </script>
 
@@ -730,6 +768,25 @@
 					</button>
 				</div>
 			</fieldset>
+
+			{#if voices.length > 1}
+				<fieldset class="age-picker">
+					<legend>想用谁的声音讲？</legend>
+					<div class="age-options">
+						{#each voices as v (v.id)}
+							<button
+								type="button"
+								class="age-btn"
+								class:selected={storyVoice === v.id}
+								aria-pressed={storyVoice === v.id}
+								onclick={() => pickVoice(v.id)}
+							>
+								<span class="age-num">🎙 {v.label}</span>
+							</button>
+						{/each}
+					</div>
+				</fieldset>
+			{/if}
 
 			<button
 				class="btn btn-primary btn-big"

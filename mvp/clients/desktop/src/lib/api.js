@@ -143,12 +143,17 @@ export async function checkHealth() {
 	throw new Error('health not ok');
 }
 
-export async function createSession(ageBand, mode) {
+export async function createSession(ageBand, mode, voice) {
 	return apiFetch('/api/sessions', {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ age_band: ageBand, mode: mode || 'guided' })
+		body: JSON.stringify({ age_band: ageBand, mode: mode || 'guided', voice: voice || 'xiao-ya' })
 	});
+}
+
+/** 音色选择列表：{default, voices: [{id, label}]}，Piper 小雅在最前。 */
+export async function listVoices() {
+	return apiFetch('/api/voices');
 }
 
 export async function getSession(sessionId) {

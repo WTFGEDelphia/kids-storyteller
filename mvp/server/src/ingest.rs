@@ -296,7 +296,7 @@ mod tests {
         let pool = mem_pool().await;
 
         // A session pinned to 0.2 before any lifecycle change.
-        db::insert_session(&pool, "sess-pin", "3-4", "0.2", "guided").await.unwrap();
+        db::insert_session(&pool, "sess-pin", "3-4", "0.2", "guided", "xiao-ya").await.unwrap();
 
         // Ingest 0.2 as draft, then publish it.
         db::upsert_ingested_version(&pool, "0.2", "../content/world.json", "hash-0.2", "v0.2", "src-x", "[]")

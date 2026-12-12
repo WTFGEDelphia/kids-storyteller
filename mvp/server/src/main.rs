@@ -26,6 +26,12 @@
 //! TUNNEL_PROXY optional; else derived from HTTPS_PROXY (:3128 ->:3130)
 //! TTS_SIDECAR_URL default http://127.0.0.1:8766 (Piper xiao_ya sidecar)
 //! TTS_CACHE_DIR default data/tts-cache (per-turn audio, gitignored)
+//! TTS_VOICES_FILE optional JSON list of ViiTorVoice clone voices
+//!   [{"id","label","ref_audio","ref_text"?}] for the voice picker
+//!   (GET /api/voices); ref recordings are deployment data, never in git
+//! VIITORVOICE_URL default http://100.72.217.1:17861 (clone gateway)
+//! VIITORVOICE_EMOTION_TAG default "happy" (empty disables the tag)
+//! VIITORVOICE_EMOTION_SCALE default 6.0 (emotion CFG strength)
 
 mod auth;
 mod cli;
@@ -72,6 +78,9 @@ age_band: String,
 /// Free-conversation entry (2026-12-11): "guided" (fixed B01-B08 main
 /// line, default) or "free" (free talk inside the story framework).
 mode: String,
+/// Narration voice id chosen at creation: "xiao-ya" (Piper, default)
+/// or a ViiTorVoice clone voice from TTS_VOICES_FILE.
+voice: String,
 /// Free-mode progress (persisted as JSON in sessions.free_state).
 free_state: FreeState,
 finished: bool,
@@ -112,6 +121,9 @@ age_band: String,
 /// Free-conversation entry: "guided" (default) | "free".
 #[serde(default)]
 mode: Option<String>,
+/// Narration voice id from GET /api/voices (default "xiao-ya").
+#[serde(default)]
+voice: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -122,6 +134,7 @@ version: String,
 current_beat_id: String,
 age_band: String,
 mode: String,
+voice: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -131,6 +144,7 @@ story_id: String,
 version: String,
 age_band: String,
 mode: String,
+voice: String,
 current_beat_id: String,
 covered_beats: Vec<String>,
 finished: bool,
@@ -279,6 +293,7 @@ version: row.story_version,
 current_beat_id: row.current_beat,
 age_band: row.age_band,
 mode: if row.mode == "free" { "free".to_string() } else { "guided".to_string() },
+voice: row.voice,
 free_state: FreeState::from_json(&row.free_state),
 finished: row.finished!= 0,
 row_version: row.row_version,
@@ -316,6 +331,18 @@ Json(serde_json::json!({
 "story": state.world.story_id,
 "version": state.world.version,
 "model": state.qwen.config.model,
+"voices": state.tts.voices().iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+}))
+}
+
+/// Voice picker list for the start screen: Piper xiao_ya first, then
+/// the configured ViiTorVoice clone voices.
+async fn list_voices(State(state): State<SharedState>) -> Json<serde_json::Value> {
+Json(serde_json::json!({
+"default": tts::PIPER_VOICE_ID,
+"voices": state.tts.voices().iter().map(|(id, label)| {
+serde_json::json!({ "id": id, "label": label })
+}).collect::<Vec<_>>(),
 }))
 }
 
@@ -339,9 +366,19 @@ StatusCode::BAD_REQUEST,
 );
 }
 };
+let voice = match req.voice.as_deref() {
+None => tts::PIPER_VOICE_ID.to_string(),
+Some(v) if state.tts.has_voice(v) => v.to_string(),
+Some(_) => {
+return err(
+StatusCode::BAD_REQUEST,
+"voice must be one of GET /api/voices",
+);
+}
+};
 let id = Uuid::new_v4().to_string();
 // Persist first so a crash between DB and memory cannot lose the session.
-if let Err(e) = db::insert_session(&state.db, &id, &req.age_band, &state.world.version, &mode).await
+if let Err(e) = db::insert_session(&state.db, &id, &req.age_band, &state.world.version, &mode, &voice).await
 {
 warn!("failed to persist new session {}: {}", id, e);
 return err(StatusCode::INTERNAL_SERVER_ERROR, "failed to create session");
@@ -353,6 +390,7 @@ version: state.world.version.clone(),
 current_beat_id: "B01".to_string(),
 age_band: req.age_band.clone(),
 mode: mode.clone(),
+voice: voice.clone(),
 free_state: FreeState::new(),
 finished: false,
 row_version: 0,
@@ -360,7 +398,7 @@ history: Vec::new(),
 chat_history: Vec::new(),
 };
 state.sessions.write().await.insert(id.clone(), session);
-info!(session_id = %id, age_band = %req.age_band, mode = %mode, "session created");
+info!(session_id = %id, age_band = %req.age_band, mode = %mode, voice = %voice, "session created");
 Json(CreateSessionResp {
 session_id: id,
 story_id: state.world.story_id.clone(),
@@ -368,6 +406,7 @@ version: state.world.version.clone(),
 current_beat_id: "B01".to_string(),
 age_band: req.age_band,
 mode,
+voice,
 })
 .into_response()
 }
@@ -390,6 +429,7 @@ story_id: s.story_id,
 version: s.version,
 age_band: s.age_band,
 mode: s.mode.clone(),
+voice: s.voice.clone(),
 current_beat_id: s.current_beat_id.clone(),
 covered_beats: if s.mode == "free" {
 s.free_state.covered_sorted()
@@ -442,6 +482,7 @@ return err(StatusCode::CONFLICT, "session finished (story ended at B08)");
 let beat_id = session.current_beat_id.clone();
 let age_band = session.age_band.clone();
 let version = session.version.clone();
+let voice = session.voice.clone();
 let Some(beat) = state.world.beat(&beat_id).cloned() else {
 return err(StatusCode::INTERNAL_SERVER_ERROR, "world file has no such beat");
 };
@@ -700,7 +741,7 @@ drop(sessions);
 // synthesize_turn_audio). The turn is already committed above, so TTS
 // can never break it.
 let (audio_url, tts_audio, tts_ms) =
-synthesize_turn_audio(&state, &session_id, &version, &narrated_id, &text).await;
+synthesize_turn_audio(&state, &session_id, &version, &narrated_id, &text, &voice).await;
 
 info!(
 session_id = %session_id, beat_id = %narrated_id,
@@ -741,9 +782,10 @@ session_id: &str,
 version: &str,
 beat_id: &str,
 text: &str,
+voice: &str,
 ) -> (String, bool, i64) {
 let tts_started = Instant::now();
-let tts_key = tts::cache_key(version, beat_id, text);
+let tts_key = tts::cache_key(&state.tts.cache_salt(voice), version, beat_id, text);
 let tts_file = tts::cache_path(&state.tts_cache_dir, &tts_key);
 let (audio_url, tts_audio) = if tts_file.exists() {
 info!(session_id = %session_id, beat_id = %beat_id, "tts cache hit");
@@ -751,7 +793,7 @@ info!(session_id = %session_id, beat_id = %beat_id, "tts cache hit");
 } else {
 match tokio::time::timeout(
 std::time::Duration::from_secs(10),
-state.tts.synthesize(text),
+state.tts.synthesize(voice, text),
 )
 .await
 {
@@ -811,6 +853,7 @@ let mut free_state = session.free_state.clone();
 free_state.current = session.current_beat_id.clone();
 let age_band = session.age_band.clone();
 let version = session.version.clone();
+let voice = session.voice.clone();
 let current_id = session.current_beat_id.clone();
 let Some(beat) = state.world.beat(&current_id).cloned() else {
 return err(StatusCode::INTERNAL_SERVER_ERROR, "world file has no such beat");
@@ -1046,7 +1089,7 @@ session.finished = true;
 drop(sessions);
 
 let (audio_url, tts_audio, tts_ms) =
-synthesize_turn_audio(&state, &session_id, &version, &narrated_id, &text).await;
+synthesize_turn_audio(&state, &session_id, &version, &narrated_id, &text, &voice).await;
 
 info!(
 session_id = %session_id, beat_id = %narrated_id,
@@ -1357,6 +1400,29 @@ let tts_url = std::env::var("TTS_SIDECAR_URL")
 .unwrap_or_else(|_| "http://127.0.0.1:8766".to_string());
 let tts_cache_dir = std::env::var("TTS_CACHE_DIR")
 .unwrap_or_else(|_| "data/tts-cache".to_string());
+// Voice selection: optional ViiTorVoice clone voices from a JSON file;
+// without it the picker offers Piper xiao_ya only.
+let viitor_url = std::env::var("VIITORVOICE_URL")
+.unwrap_or_else(|_| "http://100.72.217.1:17861".to_string());
+let clone_voices = match std::env::var("TTS_VOICES_FILE") {
+Ok(path) if !path.is_empty() => match tts::load_voices_file(&path) {
+Ok(v) => v,
+Err(e) => {
+eprintln!("FATAL: {}", e);
+std::process::exit(1);
+}
+},
+_ => Vec::new(),
+};
+let emotion_tag = match std::env::var("VIITORVOICE_EMOTION_TAG") {
+Ok(t) if t.is_empty() => None,
+Ok(t) => Some(t),
+Err(_) => Some("happy".to_string()),
+};
+let emotion_scale: f64 = std::env::var("VIITORVOICE_EMOTION_SCALE")
+.ok()
+.and_then(|s| s.parse().ok())
+.unwrap_or(6.0);
 
 let world = load_world(&world_path);
 let qwen_config = QwenConfig::from_env();
@@ -1419,7 +1485,7 @@ if let Err(e) = tokio::fs::create_dir_all(&tts_cache_dir).await {
 eprintln!("FATAL: cannot create TTS cache dir {}: {}", tts_cache_dir, e);
 std::process::exit(1);
 }
-let tts = match TtsClient::new(tts_url.clone()) {
+let tts = match TtsClient::new(tts_url.clone(), viitor_url, clone_voices, emotion_tag, emotion_scale) {
 Ok(c) => c,
 Err(e) => {
 eprintln!("FATAL: cannot build TTS HTTP client: {}", e);
@@ -1444,6 +1510,7 @@ let web_present = web_index.exists();
 // Protected routes: every session/turn/audio endpoint requires a
 // device token. /api/health and static files stay public.
 let protected = Router::new()
+.route("/api/voices", get(list_voices))
 .route("/api/sessions", post(create_session))
 .route("/api/sessions/{id}", get(get_session))
 .route("/api/sessions/{id}/turns", post(post_turn))

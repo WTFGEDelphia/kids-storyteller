@@ -57,6 +57,13 @@
       </div>
     </fieldset>
 
+    <!-- 音色选择（2026-12-12）：按钮由 app.js 按 GET /api/voices 渲染；
+         服务器只有一种音色或还没保存令牌时整组隐藏 -->
+    <fieldset id="voice-picker" class="voice-picker hidden">
+      <legend>想用谁的声音讲？</legend>
+      <div id="voice-options" class="voice-options"></div>
+    </fieldset>
+
     <button id="start-btn" class="btn btn-primary btn-big" type="button">▶ 开始讲故事</button>
     <p id="health-line" class="health-line">正在检查服务器……</p>
 
