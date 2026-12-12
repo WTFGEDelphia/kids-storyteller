@@ -27,3 +27,13 @@ v1.6 基线已于 2026-12-09 冻结（见 `docs/architecture/kids-storyteller-ar
   - 变弱的保证：讲述文本不再是逐字定稿——框架是家长预先审过的，逐字文本是模型现场生成的；模型可能在同一节多讲几轮、回答问题时提前提到下一节的事实（如被问到才答“十八碗”），但 B06 结局与 B08 结尾在 B05 覆盖前不会剧透。
   - 引导模式行为不变：固定主线、选项对齐、轮次流程均未改动，`verify-d2.py` 仍作为回归验证。
 - 验证：新增 `mvp/server/verify-free.py`（完整自由会话：提问、剧透试探、喝酒问题、跑题、走到 B08 结尾）；服务端单测新增进度守卫、跳节/剧透检测与自由提示词断言；jsdom 新增第 12 组（模式选择与自由模式流程）。
+
+## 2026-12-12 — 音色选择 + ViiTorVoice 克隆音色后端（试用）
+
+- 背景：fei 试听 ViiTorVoice-NAR 克隆音色（65.30 gpu1 自托管）后决定接入在线试，并要求三个官方示例音色都保留、开始前可先选音色。Piper xiao_ya 仍是 MVP 讲述者与兜底；克隆音色是否长期保留，待在线试用与 B01–B08 盲测后由 fei 决定。
+- 改动：
+  - 服务端 TTS 层（`src/tts.rs`）：音色注册表。内置 `xiao-ya`（Piper sidecar）；克隆音色由运维 JSON 文件 `TTS_VOICES_FILE` 定义（`[{id,label,ref_audio,ref_text?}]`，参考录音是部署数据、永不进 git），合成走 `VIITORVOICE_URL`（默认 http://100.72.217.1:17861）的 `POST /v1/voice-clone`，手写 multipart、无新依赖。合成文本默认加 `<|emotion-happy|>` 情感标签（`VIITORVOICE_EMOTION_TAG`/`VIITORVOICE_EMOTION_SCALE` 可调，标签只进 TTS 文本、不进页面文字）。克隆合成失败自动回退 Piper，再回退静态节拍音频，故事永不因音色服务中断。缓存键加入音色盐（音色 id + 参考音哈希 + 情感参数），不同音色不串缓存。
+  - API：`GET /api/voices` 返回可选音色列表；`POST /api/sessions` 接受 `voice`（未知 id 返回 400），迁移 0004 在 sessions 表加 `voice` 列（默认 `xiao-ya`，旧会话不变）；`GET /api/sessions/{id}` 与健康检查返回音色信息。配置了但损坏的音色文件启动即报错，不静默降级。
+  - 客户端：Web 与桌面开始画面增加「想用谁的声音讲？」音色选择（服务器只有一种音色或无令牌时隐藏），选择存 localStorage，建会话时传 voice；续讲恢复会话音色。
+- 不变：讲述文本与页面文字一致（情感标签不进展示文本）、安全规则与节拍流程、每轮一次模型调用、Piper 为默认与兜底。
+- 验证：服务端单测新增克隆合成/回退/音色文件校验；jsdom 新增第 13 组（音色选择）；新增 `mvp/server/verify-voices.py`（逐音色建会话、轮次音频采样率与缓存隔离、未知音色 400）。

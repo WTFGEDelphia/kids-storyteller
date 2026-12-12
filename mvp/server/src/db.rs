@@ -63,6 +63,8 @@ pub struct SessionRow {
     pub mode: String,
     /// Free-mode progress JSON; '{}' for guided sessions.
     pub free_state: String,
+    /// Narration voice id (migration 0004); "xiao-ya" for old rows.
+    pub voice: String,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -97,11 +99,12 @@ pub async fn insert_session(
     age_band: &str,
     story_version: &str,
     mode: &str,
+    voice: &str,
 ) -> Result<(), sqlx::Error> {
     let now = now_secs();
     sqlx::query(
         "INSERT INTO sessions (id, age_band, story_version, current_beat, finished, \
-         row_version, created_at, updated_at, mode, free_state) VALUES (?, ?, ?, 'B01', 0, 0, ?, ?, ?, '{}')",
+         row_version, created_at, updated_at, mode, free_state, voice) VALUES (?, ?, ?, 'B01', 0, 0, ?, ?, ?, '{}', ?)",
     )
     .bind(id)
     .bind(age_band)
@@ -109,6 +112,7 @@ pub async fn insert_session(
     .bind(now)
     .bind(now)
     .bind(mode)
+    .bind(voice)
     .execute(pool)
     .await?;
     Ok(())
@@ -646,7 +650,7 @@ mod tests {
     #[tokio::test]
     async fn session_turn_roundtrip_with_optimistic_lock() {
         let pool = mem_pool().await;
-        insert_session(&pool, "sess-1", "3-4", "0.2", "guided").await.unwrap();
+        insert_session(&pool, "sess-1", "3-4", "0.2", "guided", "xiao-ya").await.unwrap();
         let row = get_session(&pool, "sess-1").await.unwrap().unwrap();
         assert_eq!(row.current_beat, "B01");
         assert_eq!(row.row_version, 0);
@@ -690,7 +694,7 @@ mod tests {
     #[tokio::test]
     async fn free_session_persists_mode_and_free_state() {
         let pool = mem_pool().await;
-        insert_session(&pool, "sess-free", "3-4", "0.2", "free").await.unwrap();
+        insert_session(&pool, "sess-free", "3-4", "0.2", "free", "xiao-ya").await.unwrap();
         let row = get_session(&pool, "sess-free").await.unwrap().unwrap();
         assert_eq!(row.mode, "free");
         assert_eq!(row.free_state, "{}");

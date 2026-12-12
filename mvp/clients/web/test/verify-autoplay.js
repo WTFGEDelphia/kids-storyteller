@@ -113,6 +113,19 @@ function turnResponse(body) {
 function mockFetch(url, options) {
   const pathOnly = String(url).split('?')[0];
   const method = (options && options.method) || 'GET';
+  if (pathOnly === '/api/voices') {
+    return Promise.resolve({
+      ok: true, status: 200,
+      json: async () => ({
+        default: 'xiao-ya',
+        voices: [
+          { id: 'xiao-ya', label: '小雅' },
+          { id: 'male', label: '男声' },
+          { id: 'female1', label: '女声一' },
+        ],
+      }),
+    });
+  }
   if (pathOnly === '/api/health') {
     return Promise.resolve({ ok: true, status: 200, json: async () => ({ status: 'ok', version: '0.2' }) });
   }
@@ -433,6 +446,21 @@ async function main() {
   check('切回后建会话发了 mode=guided', lastCreateBody && lastCreateBody.mode === 'guided', JSON.stringify(lastCreateBody));
   check('跟着故事走恢复 2 个选项', document.querySelectorAll('.choice-btn').length === 2);
   check('进度区显示跟着故事走', document.getElementById('mode-tag').textContent.includes('跟着故事走'));
+
+  console.log('== 13. 音色选择：开始画面选音色，建会话带 voice');
+  document.getElementById('again-btn').click();
+  await sleep(200);
+  check('音色选择组可见', !document.getElementById('voice-picker').classList.contains('hidden'));
+  check('有 3 个音色按钮', document.querySelectorAll('.voice-btn').length === 3);
+  check('默认选中小雅', document.querySelector('.voice-btn[data-voice="xiao-ya"]').classList.contains('selected'));
+  document.querySelector('.voice-btn[data-voice="male"]').click();
+  await sleep(100);
+  check('点选男声后选中态切换', document.querySelector('.voice-btn[data-voice="male"]').classList.contains('selected')
+    && !document.querySelector('.voice-btn[data-voice="xiao-ya"]').classList.contains('selected'));
+  check('选择存进 localStorage', window.localStorage.getItem('wusong_voice') === 'male');
+  document.getElementById('start-btn').click();
+  await sleep(300);
+  check('建会话发了 voice=male', lastCreateBody && lastCreateBody.voice === 'male', JSON.stringify(lastCreateBody));
 
   console.log('');
   if (failures === 0) console.log('ALL CHECKS PASSED');

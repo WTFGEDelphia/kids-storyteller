@@ -382,3 +382,23 @@ body {
   .audio-row { flex-wrap: wrap; }
   .btn-audio { flex: 1 1 100%; }
 }
+
+/* 音色选择（2026-12-12）：与方式选择同风格，按钮可换行 */
+.voice-picker { border: none; padding: 0; margin: 20px 0; }
+.voice-picker legend {
+  font-size: 1.25rem; font-weight: 700; text-align: center;
+  width: 100%; margin-bottom: 12px;
+}
+.voice-options { display: flex; flex-wrap: wrap; gap: 12px; }
+.voice-btn {
+  flex: 1 1 30%; min-width: 120px; padding: 16px 10px;
+  font-family: inherit; color: var(--text);
+  border: 3px solid var(--border); border-radius: var(--radius);
+  background: var(--surface); font-size: 1.15rem; font-weight: 800;
+  cursor: pointer;
+}
+.voice-btn.selected {
+  border-color: var(--accent);
+  background: #e6f4ec;
+  box-shadow: 0 0 0 2px var(--accent);
+}
