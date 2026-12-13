@@ -54,6 +54,7 @@ let sessionId = null;
 let ageBand = "3-4";
 let storyMode = "guided"; // "guided" 跟着故事走 | "free" 自由聊故事
 let storyVoice = "xiao-ya"; // 讲述音色 id，来自 GET /api/voices（默认 Piper 小雅）
+let storyVoiceLabel = "小雅"; // 所选音色显示名，播放提示跟随它（2026-12-13 审核修复）
 const VOICE_KEY = "wusong_voice";
 let currentBeatId = null;
 let currentChoices = []; // [{id, label}]
@@ -382,7 +383,7 @@ function renderTurn(data) {
   // 这轮的回话放完了（setupAudio 会自动播放），轮到孩子说/选：
   // 想说话就按住麦克风，不想说就等 3 秒，故事自己继续讲。
   showCallStatus(data.free_speech
-    ? "小雅姐姐说完啦，到你说，按住说话；不想说就等一会儿，故事自己会继续讲。"
+    ? storyVoiceLabel + "说完啦，到你说，按住说话；不想说就等一会儿，故事自己会继续讲。"
     : "讲到下一节啦，到你说，按住说话；不想说就等一会儿，故事自己会继续讲。");
   setTalkEnabled(true);
 
@@ -415,7 +416,7 @@ function renderTurn(data) {
     btn.className = "btn choice-btn";
     btn.textContent = (idx + 1) + ". " + choice.label;
     btn.dataset.choiceId = choice.id;
-    btn.addEventListener("click", () => postTurn(choice.id, choice.label));
+    btn.addEventListener("click", () => { unlockAudio(); postTurn(choice.id, choice.label); });
     els.choices.appendChild(btn);
   });
 }
@@ -488,10 +489,11 @@ async function setupAudio(audioUrl) {
   const attempt = player.play();
   if (attempt && attempt.catch) {
     attempt.then(() => {
-      els.audioState.textContent = "🔊 正在播放小雅姐姐的声音";
+      els.audioState.textContent = "🔊 正在播放：" + storyVoiceLabel;
     }).catch(() => {
-      els.audioState.textContent = "点“播放”听小雅姐姐讲";
-      scheduleAutoplay(AUTOPLAY_NO_AUDIO_DELAY_MS);
+      // 被浏览器拦截：等孩子点播放，不静默翻节（2026-12-13 审核修复）。
+      els.audioState.textContent = "点“播放”听" + storyVoiceLabel + "讲";
+      els.playBtn.textContent = "🔊 播放";
     });
   }
 }
@@ -501,7 +503,7 @@ els.playBtn.addEventListener("click", () => {
   if (!player.src) return;
   if (player.paused) {
     player.play().then(() => {
-      els.audioState.textContent = "🔊 正在播放小雅姐姐的声音";
+      els.audioState.textContent = "🔊 正在播放：" + storyVoiceLabel;
       els.playBtn.textContent = "⏸ 暂停";
     }).catch(() => {
       els.audioState.textContent = "播不出来，先看文字讲吧";
@@ -677,7 +679,7 @@ async function sendCallVoice(blob) {
       setTalkEnabled(true);
     } else if (transcript) {
       // 没命中选项：自由说话——服务端在本节内回一句，不推进故事。
-      showCallStatus("你说的是：“" + transcript + "”，小雅姐姐想一想……");
+      showCallStatus("你说的是：“" + transcript + "”，" + storyVoiceLabel + "想一想……");
       await postTurn(null, null, transcript);
       setTalkEnabled(true);
     } else {
@@ -814,7 +816,7 @@ document.querySelectorAll(".mode-btn").forEach((btn) => {
   });
 });
 
-els.startBtn.addEventListener("click", startStory);
+els.startBtn.addEventListener("click", () => { unlockAudio(); startStory(); });
 els.retryBtn.addEventListener("click", async () => {
   const ok = await checkHealth();
   if (ok) showServerError(false);
@@ -839,6 +841,46 @@ els.againBtn.addEventListener("click", () => {
 // ============ 音色选择（2026-12-12） ============
 // 服务器配了克隆音色（TTS_VOICES_FILE）时开始画面多一组音色按钮；
 // 只有 Piper 小雅一种、没令牌或拉取失败时整组隐藏，行为与以前一致。
+// 音频解锁（2026-12-13 审核修复）：浏览器只允许在用户手势内首次
+// play()。点“开始/试听/选项”的瞬间先在同一个播放器上播一小段静音，
+// 之后异步拿到讲述录音再 play() 就不会被拦截。
+const SILENT_WAV = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=";
+let audioUnlocked = false;
+function unlockAudio() {
+  if (audioUnlocked) return;
+  const player = els.audioPlayer;
+  try {
+    player.src = SILENT_WAV;
+    const attempt = player.play();
+    if (attempt && attempt.then) {
+      attempt.then(() => { audioUnlocked = true; player.pause(); }).catch(() => {});
+    }
+  } catch (e) { /* 解锁失败时退回手动点播放 */ }
+}
+
+// 试听所选音色：服务端合成一句固定样本（带缓存），点按本身也解锁音频。
+async function previewVoice(voice, btn) {
+  unlockAudio();
+  btn.disabled = true;
+  btn.textContent = "合成中……";
+  try {
+    const data = await apiFetch("/api/voices/" + encodeURIComponent(voice.id) + "/preview");
+    const url = await fetchAudioObjectUrl(data.audio_url);
+    const player = els.audioPlayer;
+    player.src = url;
+    player.load();
+    await player.play();
+    audioUnlocked = true;
+  } catch (e) {
+    btn.textContent = "试听失败";
+    setTimeout(() => { btn.textContent = "▶ 试听"; }, 2000);
+    return;
+  } finally {
+    btn.disabled = false;
+    if (btn.textContent === "合成中……") btn.textContent = "▶ 试听";
+  }
+}
+
 async function loadVoices() {
   if (!getToken()) {
     els.voicePicker.classList.add("hidden");
@@ -856,6 +898,8 @@ async function loadVoices() {
     if (voices.some((v) => v.id === saved)) storyVoice = saved;
     else if (!voices.some((v) => v.id === storyVoice)) storyVoice = data.default || voices[0].id;
     els.voiceOptions.innerHTML = "";
+    const current = voices.find((v) => v.id === storyVoice);
+    if (current) storyVoiceLabel = current.label;
     voices.forEach((v) => {
       const btn = document.createElement("button");
       btn.type = "button";
@@ -865,6 +909,7 @@ async function loadVoices() {
       btn.textContent = "🎙 " + v.label;
       btn.addEventListener("click", () => {
         storyVoice = v.id;
+        storyVoiceLabel = v.label;
         try { localStorage.setItem(VOICE_KEY, v.id); } catch (e) { /* ignore */ }
         els.voiceOptions.querySelectorAll(".voice-btn").forEach((b) => {
           const on = b.dataset.voice === storyVoice;
@@ -872,7 +917,17 @@ async function loadVoices() {
           b.setAttribute("aria-pressed", on ? "true" : "false");
         });
       });
-      els.voiceOptions.appendChild(btn);
+      const row = document.createElement("span");
+      row.className = "voice-row";
+      row.appendChild(btn);
+      const previewBtn = document.createElement("button");
+      previewBtn.type = "button";
+      previewBtn.className = "voice-preview-btn";
+      previewBtn.textContent = "▶ 试听";
+      previewBtn.setAttribute("aria-label", "试听" + v.label);
+      previewBtn.addEventListener("click", () => previewVoice(v, previewBtn));
+      row.appendChild(previewBtn);
+      els.voiceOptions.appendChild(row);
     });
     els.voicePicker.classList.remove("hidden");
   } catch (e) {

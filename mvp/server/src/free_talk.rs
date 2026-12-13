@@ -185,7 +185,7 @@ pub fn apply_outcome(state: &mut FreeState, outcome: &Progress) {
 /// speech itself never forces: a child can keep asking about the
 /// current beat for as long as they like.
 pub fn should_force_advance(state: &FreeState, free_speech: bool) -> bool {
-    !free_speech && state.same_beat_streak >= 2
+    !free_speech && state.same_beat_streak >= 1
 }
 
 #[cfg(test)]
@@ -295,8 +295,10 @@ mod tests {
     #[test]
     fn force_advance_after_two_stays() {
         let mut st = state_at("B01", &["B01"]);
-        st.same_beat_streak = 1;
+        st.same_beat_streak = 0;
         assert!(!should_force_advance(&st, false));
+        st.same_beat_streak = 1;
+        assert!(should_force_advance(&st, false));
         st.same_beat_streak = 2;
         assert!(should_force_advance(&st, false));
         st.same_beat_streak = 3;

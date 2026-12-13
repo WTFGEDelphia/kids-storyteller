@@ -402,3 +402,6 @@ body {
   background: #e6f4ec;
   box-shadow: 0 0 0 2px var(--accent);
 }
+
+.voice-row { display: inline-flex; gap: 4px; align-items: center; margin: 2px; }
+.voice-preview-btn { font-size: 0.85em; padding: 4px 8px; border-radius: 999px; cursor: pointer; }
