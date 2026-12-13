@@ -30,7 +30,7 @@
 //!   [{"id","label","ref_audio","ref_text"?}] for the voice picker
 //!   (GET /api/voices); ref recordings are deployment data, never in git
 //! VIITORVOICE_URL default http://100.72.217.1:17861 (clone gateway)
-//! VIITORVOICE_EMOTION_TAG default "happy" (empty disables the tag)
+//! VIITORVOICE_EMOTION_TAG default off (set e.g. "happy" to enable; shifts clone pitch)
 //! VIITORVOICE_EMOTION_SCALE default 6.0 (emotion CFG strength)
 
 mod auth;
@@ -344,6 +344,25 @@ Json(serde_json::json!({
 serde_json::json!({ "id": id, "label": label })
 }).collect::<Vec<_>>(),
 }))
+}
+
+/// Voice preview for the picker: synthesize one fixed sample line in
+/// the requested voice (cached like turn audio) and return its URL.
+async fn voice_preview(
+State(state): State<SharedState>,
+Path(voice_id): Path<String>,
+) -> Response {
+if !state.tts.has_voice(&voice_id) {
+return err(StatusCode::NOT_FOUND, "unknown voice");
+}
+let sample = "你好呀，我来给你讲武松打虎的故事，咱们出发吧！";
+let version = state.world.version.clone();
+let (audio_url, tts_audio, _tts_ms) =
+synthesize_turn_audio(&state, "preview", &version, "preview", sample, &voice_id).await;
+if !tts_audio {
+return err(StatusCode::SERVICE_UNAVAILABLE, "preview synthesis failed");
+}
+Json(serde_json::json!({ "voice": voice_id, "audio_url": audio_url })).into_response()
 }
 
 async fn create_session(
@@ -1443,7 +1462,7 @@ _ => Vec::new(),
 let emotion_tag = match std::env::var("VIITORVOICE_EMOTION_TAG") {
 Ok(t) if t.is_empty() => None,
 Ok(t) => Some(t),
-Err(_) => Some("happy".to_string()),
+Err(_) => None, // default off since 2026-12-13 audit: emotion tag shifted clone pitch away from the reference voice
 };
 let emotion_scale: f64 = std::env::var("VIITORVOICE_EMOTION_SCALE")
 .ok()
@@ -1537,6 +1556,7 @@ let web_present = web_index.exists();
 // device token. /api/health and static files stay public.
 let protected = Router::new()
 .route("/api/voices", get(list_voices))
+.route("/api/voices/{id}/preview", get(voice_preview))
 .route("/api/sessions", post(create_session))
 .route("/api/sessions/{id}", get(get_session))
 .route("/api/sessions/{id}/turns", post(post_turn))
@@ -1561,7 +1581,14 @@ let mut app: Router<()> = router.layer(CorsLayer::permissive()).with_state(state
 if web_present {
 // Serve the built web client (index.html at /, assets below it).
 // API routes above take precedence; this only catches other paths.
-app = app.fallback_service(ServeDir::new(&web_dir));
+// no-cache: browsers must revalidate index/app.js/styles so a
+// deployed client update is never masked by heuristic caching.
+app = app.fallback_service(ServeDir::new(&web_dir)).layer(
+tower_http::set_header::SetResponseHeaderLayer::if_not_present(
+axum::http::header::CACHE_CONTROL,
+axum::http::HeaderValue::from_static("no-cache"),
+),
+);
 info!(web_dir = %web_dir, "serving web client static files");
 }
 

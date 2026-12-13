@@ -20,8 +20,8 @@
 //! committed to the repo. Synthesis POSTs multipart text +
 //! language=zh + ref_audio to {VIITORVOICE_URL}/v1/voice-clone
 //! (default http://100.72.217.1:17861, the 65.30 GPU host). An
-//! optional emotion tag (env VIITORVOICE_EMOTION_TAG, default
-//! "happy"; empty disables) is prefixed to the TTS text only — the
+//! optional emotion tag (env VIITORVOICE_EMOTION_TAG, default off;
+//! set e.g. "happy" to enable) is prefixed to the TTS text only — the
 //! displayed text never carries the tag — with CFG strength
 //! VIITORVOICE_EMOTION_SCALE (default 6.0). On any ViiTorVoice
 //! failure the Piper sidecar is tried next, then the caller falls
